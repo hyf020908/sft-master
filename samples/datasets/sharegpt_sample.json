@@ -1,0 +1,20 @@
+[
+  {"conversations":[{"from":"human","value":"你好"},{"from":"gpt","value":"你好！有什么可以帮你？"}]},
+  {"conversations":[{"from":"human","value":"什么是 LoRA？"},{"from":"gpt","value":"LoRA 是一种参数高效微调方法。"}]},
+  {"conversations":[{"from":"human","value":"请计算 12 乘以 8。"},{"from":"gpt","value":"12 乘以 8 等于 96。"}]},
+  {"conversations":[{"from":"human","value":"Python 中如何创建空列表？"},{"from":"gpt","value":"可以使用 [] 或 list() 创建空列表。"}]},
+  {"conversations":[{"from":"human","value":"什么是 REST API？"},{"from":"gpt","value":"REST API 是一种基于资源和标准 HTTP 方法设计的网络接口。"}]},
+  {"conversations":[{"from":"human","value":"帮我把“早上好”翻译成英文。"},{"from":"gpt","value":"Good morning."}]},
+  {"conversations":[{"from":"human","value":"JSONL 和 JSON 有什么区别？"},{"from":"gpt","value":"JSONL 每行保存一个独立 JSON 值，JSON 通常将完整数据保存为一个整体结构。"}]},
+  {"conversations":[{"from":"human","value":"什么是模型推理？"},{"from":"gpt","value":"模型推理是使用训练好的模型对新输入生成预测或回答的过程。"}]},
+  {"conversations":[{"from":"human","value":"请给出一个偶数。"},{"from":"gpt","value":"例如 8。"}]},
+  {"conversations":[{"from":"human","value":"为什么要保存训练检查点？"},{"from":"gpt","value":"检查点可用于恢复中断的训练、比较不同阶段效果或部署特定版本。"}]},
+  {"conversations":[{"from":"human","value":"Redis 的主要特点是什么？"},{"from":"gpt","value":"Redis 是高性能的内存数据存储，支持多种数据结构和持久化。"}]},
+  {"conversations":[{"from":"human","value":"请用一句话解释数据库索引。"},{"from":"gpt","value":"数据库索引通过额外的数据结构加快查询，但会占用空间并增加写入成本。"}]},
+  {"conversations":[{"from":"human","value":"5 的平方是多少？"},{"from":"gpt","value":"5 的平方是 25。"}]},
+  {"conversations":[{"from":"human","value":"什么是 Mock 测试？"},{"from":"gpt","value":"Mock 测试使用可控的模拟对象替代真实依赖，以便稳定地验证目标逻辑。"}]},
+  {"conversations":[{"from":"human","value":"如何降低模型训练中的显存占用？"},{"from":"gpt","value":"可以减小批次、启用梯度检查点、使用量化或采用参数高效微调。"}]},
+  {"conversations":[{"from":"human","value":"请给项目发布写一句简短通知。"},{"from":"gpt","value":"新版本已发布，欢迎升级体验并反馈问题。"}]},
+  {"conversations":[{"from":"human","value":"HTTP 状态码 404 表示什么？"},{"from":"gpt","value":"404 表示服务器没有找到请求的资源。"}]},
+  {"conversations":[{"from":"human","value":"什么是异步任务？"},{"from":"gpt","value":"异步任务是在主请求流程之外执行，并通过状态查询或回调返回结果的任务。"}]}
+]

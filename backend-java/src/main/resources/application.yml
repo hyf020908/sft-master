@@ -1,0 +1,26 @@
+server:
+  port: 8080
+spring:
+  datasource:
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:3306}/${MYSQL_DATABASE:sft_master}?useUnicode=true&characterEncoding=utf8&serverTimezone=UTC
+    username: ${MYSQL_USER:sft}
+    password: ${MYSQL_PASSWORD:sft_password}
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+  servlet:
+    multipart:
+      max-file-size: 100MB
+      max-request-size: 100MB
+mybatis:
+  configuration:
+    map-underscore-to-camel-case: true
+sft:
+  internal-token: ${INTERNAL_TOKEN:dev-internal-token}
+  storage-root: ${SFT_STORAGE_ROOT:../storage}
+  task-stream: ${TASK_STREAM_NAME:sft:task:stream}
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html

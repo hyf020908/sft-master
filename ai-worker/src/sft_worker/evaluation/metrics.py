@@ -1,0 +1,49 @@
+from __future__ import annotations
+from collections import Counter
+from difflib import SequenceMatcher
+import json
+
+
+def exact_match(prediction: str, reference: str) -> float:
+    return float(prediction.strip() == reference.strip())
+
+
+def json_validity(text: str) -> float:
+    try: json.loads(text); return 1.0
+    except (json.JSONDecodeError, TypeError): return 0.0
+
+
+def keyword_coverage(prediction: str, keywords: list[str]) -> float:
+    return sum(k.lower() in prediction.lower() for k in keywords) / len(keywords) if keywords else 1.0
+
+
+def length_ratio(prediction: str, reference: str) -> float | None:
+    return len(prediction) / len(reference) if reference else None
+
+
+def rouge_l(prediction: str, reference: str) -> float:
+    if not prediction or not reference: return 0.0
+    return SequenceMatcher(None, prediction, reference).ratio()
+
+
+def structured_json_metrics(text: str, reference: str | None, required_fields: list[str]) -> dict:
+    try: parsed = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return {"jsonValidity": 0.0, "requiredFieldHitRate": 0.0, "fieldValueAccuracy": 0.0}
+    hit = sum(field in parsed for field in required_fields) / len(required_fields) if required_fields else 1.0
+    accuracy = 0.0
+    if reference:
+        try:
+            expected = json.loads(reference)
+            fields = required_fields or list(expected)
+            accuracy = sum(parsed.get(f) == expected.get(f) for f in fields) / len(fields) if fields else 1.0
+        except json.JSONDecodeError:
+            accuracy = 0.0
+    return {"jsonValidity": 1.0, "requiredFieldHitRate": hit, "fieldValueAccuracy": accuracy}
+
+
+def percentile(values: list[float], p: float) -> float:
+    if not values: return 0.0
+    ordered = sorted(values); position = (len(ordered) - 1) * p
+    low, high = int(position), min(int(position) + 1, len(ordered)-1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (position-low)

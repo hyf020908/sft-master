@@ -1,0 +1,1 @@
+"""SFT Master AI worker."""

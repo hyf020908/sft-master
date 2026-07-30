@@ -1,0 +1,48 @@
+name: sft-master
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-sft_master}
+      MYSQL_USER: ${MYSQL_USER:-sft}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-sft_password}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root_password}
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./mysql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports: ["3306:3306"]
+    healthcheck: {test: ["CMD","mysqladmin","ping","-h","localhost"], interval: 5s, timeout: 3s, retries: 20}
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+    healthcheck: {test: ["CMD","redis-cli","ping"], interval: 5s, timeout: 3s, retries: 20}
+  backend-java:
+    build: ../backend-java
+    environment:
+      MYSQL_HOST: mysql
+      REDIS_HOST: redis
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-internal-token}
+      SFT_STORAGE_ROOT: /storage
+    volumes: ["../storage:/storage"]
+    ports: ["8080:8080"]
+    depends_on:
+      mysql: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    healthcheck: {test: ["CMD","wget","-q","-O","-","http://localhost:8080/v3/api-docs"], interval: 10s, timeout: 5s, retries: 20}
+    logging: {options: {max-size: "10m", max-file: "3"}}
+  ai-worker:
+    build: ../ai-worker
+    environment:
+      REDIS_HOST: redis
+      JAVA_BACKEND_URL: http://backend-java:8080
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-internal-token}
+      SFT_STORAGE_ROOT: /storage
+      SFT_MOCK_MODE: "true"
+    volumes: ["../storage:/storage"]
+    ports: ["8000:8000"]
+    depends_on:
+      redis: {condition: service_healthy}
+      backend-java: {condition: service_healthy}
+    logging: {options: {max-size: "10m", max-file: "3"}}
+volumes:
+  mysql-data:

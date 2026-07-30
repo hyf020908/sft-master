@@ -1,0 +1,18 @@
+{"instruction":"用一句话介绍机器学习。","input":"","output":"机器学习让计算机从数据中学习规律并作出预测。"}
+{"instruction":"计算 2+3。","input":"","output":"5"}
+{"instruction":"将下面的句子翻译成英文。","input":"今天天气很好。","output":"The weather is nice today."}
+{"instruction":"解释什么是过拟合。","input":"","output":"过拟合是模型过度记忆训练数据，导致在新数据上的泛化能力下降。"}
+{"instruction":"给出三个常见的 Python 数据类型。","input":"","output":"字符串、整数和列表。"}
+{"instruction":"计算一个长为 6、宽为 4 的矩形面积。","input":"","output":"矩形面积为 6×4=24。"}
+{"instruction":"把以下词语按字母顺序排列。","input":"banana, apple, cherry","output":"apple, banana, cherry"}
+{"instruction":"用一句话说明 HTTP 的用途。","input":"","output":"HTTP 是客户端与服务器之间传输超文本及其他资源的应用层协议。"}
+{"instruction":"判断下面的 JSON 是否有效。","input":"{\"name\":\"SFT Master\",\"version\":1}","output":"有效，这是一个包含 name 和 version 字段的 JSON 对象。"}
+{"instruction":"将摄氏 25 度换算为华氏温度。","input":"","output":"25 摄氏度等于 77 华氏度。"}
+{"instruction":"概括下面这句话。","input":"持续集成会在代码变更后自动构建并运行测试，从而尽早发现问题。","output":"持续集成通过自动构建和测试来尽早发现问题。"}
+{"instruction":"列出训练大语言模型时常见的两个超参数。","input":"","output":"学习率和批次大小。"}
+{"instruction":"解释 Redis Stream 的一个典型用途。","input":"","output":"Redis Stream 常用于构建支持消费者组的异步消息队列。"}
+{"instruction":"为变量 user_count 写一个简短说明。","input":"","output":"user_count 表示当前统计到的用户数量。"}
+{"instruction":"找出序列中的最大值。","input":"3, 8, 2, 11, 5","output":"最大值是 11。"}
+{"instruction":"给出一句礼貌的会议延期通知。","input":"","output":"很抱歉，由于日程冲突，本次会议需要延期，新的时间确认后会尽快通知大家。"}
+{"instruction":"说明单元测试与集成测试的主要区别。","input":"","output":"单元测试关注独立组件，集成测试关注多个组件协作时的行为。"}
+{"instruction":"将字符串转换为小写。","input":"SFT MASTER","output":"sft master"}

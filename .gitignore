@@ -1,0 +1,16 @@
+.env
+.venv/
+node_modules/
+target/
+__pycache__/
+.pytest_cache/
+*.py[co]
+*.egg-info/
+.coverage
+storage/datasets/*
+storage/checkpoints/*
+storage/models/*
+storage/logs/*
+storage/reports/*
+storage/charts/*
+!storage/**/.gitkeep
