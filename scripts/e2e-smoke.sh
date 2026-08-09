@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 API="${API:-http://localhost:8080}"
-MOCK="${MOCK_API:-http://localhost:8000}"
-MODEL_ENDPOINT="${MODEL_ENDPOINT:-http://ai-worker:8000/v1}"
-curl -fsS "$MOCK/health" >/dev/null
+WORKER="${WORKER_API:-http://localhost:8000}"
+: "${MODEL_ENDPOINT:?Set MODEL_ENDPOINT to an OpenAI-compatible base URL}"
+: "${MODEL_NAME:?Set MODEL_NAME to the served model name}"
+MODEL_API_KEY_ENV="${MODEL_API_KEY_ENV:-OPENAI_API_KEY}"
+curl -fsS "$WORKER/health" >/dev/null
 json_field(){ python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][sys.argv[1]])' "$1"; }
 status_field(){ python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["status"])'; }
 poll_status(){
@@ -31,18 +33,21 @@ done
 test "$VALID" = VALID
 EXPERIMENT=$(python3 - "$VERSION_ID" <<'PY' | curl -fsS -H "X-User-Id: $UID_VALUE" -H 'Content-Type: application/json' -d @- "$API/api/experiments"
 import json,sys
-print(json.dumps({"name":"smoke-lora","baseModel":"mock-base","datasetVersionId":int(sys.argv[1]),"finetuningType":"LORA",
+print(json.dumps({"name":"smoke-lora","baseModel":__import__('os').environ.get('BASE_MODEL','Qwen/Qwen2.5-0.5B'),"datasetVersionId":int(sys.argv[1]),"finetuningType":"LORA",
 "trainingConfig":{"learningRate":0.0002,"numTrainEpochs":1,"perDeviceTrainBatchSize":2,"gradientAccumulationSteps":2,"cutoffLen":256,
 "loraRank":8,"loraAlpha":16,"loraDropout":0.05,"loraTarget":"all","quantizationBit":None,"gradientCheckpointing":True,"bf16":False,"distributedStrategy":"NONE","maxRetries":1}}))
 PY
 )
 EXPERIMENT_ID=$(printf '%s' "$EXPERIMENT"|json_field id)
-RUN=$(curl -fsS -X POST -H "X-User-Id: $UID_VALUE" "$API/api/experiments/$EXPERIMENT_ID/training-runs")
+RUN=$(curl -fsS -X POST -H "X-User-Id: $UID_VALUE" -H "Idempotency-Key: smoke-$EXPERIMENT_ID" "$API/api/experiments/$EXPERIMENT_ID/training-runs")
 RUN_ID=$(printf '%s' "$RUN"|json_field id)
 poll_status "$API/api/training-runs/$RUN_ID" SUCCEEDED >/dev/null
 MODEL_ID=$(curl -fsS "$API/api/models"|python3 -c 'import json,sys; x=json.load(sys.stdin)["data"]; assert x; print(x[0]["id"])')
 deploy(){
- curl -fsS -H 'Content-Type: application/json' -d "{\"deploymentName\":\"$1\",\"backendType\":\"MOCK\",\"config\":{\"endpointUrl\":\"$MODEL_ENDPOINT\"}}" "$API/api/models/$MODEL_ID/deploy"
+ python3 - "$1" "$MODEL_ENDPOINT" "$MODEL_NAME" "$MODEL_API_KEY_ENV" <<'PY' | curl -fsS -H 'Content-Type: application/json' -d @- "$API/api/models/$MODEL_ID/deploy"
+import json,sys
+print(json.dumps({"deploymentName":sys.argv[1],"backendType":"EXTERNAL_OPENAI_COMPATIBLE","config":{"baseUrl":sys.argv[2],"modelName":sys.argv[3],"apiKeyEnv":sys.argv[4]}}))
+PY
 }
 BASE=$(deploy smoke-base); BASE_ID=$(printf '%s' "$BASE"|json_field id)
 CANDIDATE=$(deploy smoke-candidate); CANDIDATE_ID=$(printf '%s' "$CANDIDATE"|json_field id)

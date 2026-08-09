@@ -10,8 +10,9 @@ public class TaskQueueService {
  public TaskQueueService(StringRedisTemplate redis,TaskMessageFactory factory,@Value("${sft.task-stream}") String stream){
    this.redis=redis;this.factory=factory;this.stream=stream;
  }
- public void publish(long taskId,String type,long referenceId,String payload){
-   redis.opsForStream().add(StreamRecords.newRecord().ofMap(factory.create(taskId,type,referenceId,payload)).withStreamKey(stream));
+ public void publish(long taskId,String type,long referenceId,String payload,String outboxId){
+   var fields=new java.util.LinkedHashMap<>(factory.create(taskId,type,referenceId,payload));fields.put("outboxId",outboxId);
+   redis.opsForStream().add(StreamRecords.newRecord().ofMap(fields).withStreamKey(stream));
  }
  public void requestCancel(long runId){redis.opsForValue().set("sft:task:cancel:"+runId,"true");}
  public Object progress(long runId){return redis.opsForHash().entries("sft:task:progress:"+runId);}

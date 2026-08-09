@@ -21,6 +21,9 @@ sft:
   internal-token: ${INTERNAL_TOKEN:dev-internal-token}
   storage-root: ${SFT_STORAGE_ROOT:../storage}
   task-stream: ${TASK_STREAM_NAME:sft:task:stream}
+  outbox:
+    poll-interval-ms: ${OUTBOX_POLL_INTERVAL_MS:500}
+    batch-size: ${OUTBOX_BATCH_SIZE:50}
 springdoc:
   swagger-ui:
     path: /swagger-ui.html

@@ -10,15 +10,16 @@ class Settings(BaseSettings):
     java_backend_url: str = "http://localhost:8080"
     internal_token: str = "dev-internal-token"
     sft_storage_root: Path = Path("../storage")
-    sft_mock_mode: bool = True
-    sft_mock_step_delay_ms: int = 10
     task_stream_name: str = "sft:task:stream"
     task_consumer_group: str = "sft-worker-group"
     task_consumer_name: str = "worker-1"
     task_max_retries: int = 3
+    task_claim_idle_ms: int = 60_000
     llamafactory_cli: str = "llamafactory-cli"
-    real_deployment_enabled: bool = False
     openai_compatible_timeout_seconds: float = 60
+    deployment_startup_timeout_seconds: float = 300
+    worker_host: str = "0.0.0.0"
+    worker_port: int = 8000
 
 
 settings = Settings()

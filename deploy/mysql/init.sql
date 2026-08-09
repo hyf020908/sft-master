@@ -19,16 +19,19 @@ CREATE TABLE experiments (
  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
  INDEX idx_experiments_user(user_id),FOREIGN KEY(user_id) REFERENCES users(id),FOREIGN KEY(dataset_version_id) REFERENCES dataset_versions(id));
 CREATE TABLE training_runs (
- id BIGINT PRIMARY KEY AUTO_INCREMENT,experiment_id BIGINT NOT NULL,run_number INT NOT NULL,status VARCHAR(32) NOT NULL,progress DECIMAL(5,2) DEFAULT 0,
+ id BIGINT PRIMARY KEY AUTO_INCREMENT,experiment_id BIGINT NOT NULL,run_number INT NOT NULL,idempotency_key VARCHAR(128) NOT NULL,status VARCHAR(32) NOT NULL,progress DECIMAL(5,2) DEFAULT 0,
  current_step INT,total_steps INT,current_epoch DECIMAL(8,3),train_loss DOUBLE,eval_loss DOUBLE,learning_rate DOUBLE,tokens_per_second DOUBLE,samples_per_second DOUBLE,
- peak_gpu_memory_mb BIGINT,attempt_count INT DEFAULT 0,started_at TIMESTAMP NULL,finished_at TIMESTAMP NULL,generated_config_path TEXT,log_path TEXT,output_path TEXT,
+ peak_gpu_memory_mb BIGINT,attempt_count INT DEFAULT 0,worker_id VARCHAR(255),version BIGINT NOT NULL DEFAULT 0,started_at TIMESTAMP NULL,finished_at TIMESTAMP NULL,generated_config_path TEXT,log_path TEXT,output_path TEXT,
  metrics_json LONGTEXT,error_code VARCHAR(64),error_message TEXT,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
- UNIQUE KEY uk_experiment_run(experiment_id,run_number),INDEX idx_training_status(status),FOREIGN KEY(experiment_id) REFERENCES experiments(id));
+ UNIQUE KEY uk_experiment_run(experiment_id,run_number),UNIQUE KEY uk_training_idempotency(experiment_id,idempotency_key),INDEX idx_training_status(status),FOREIGN KEY(experiment_id) REFERENCES experiments(id));
+CREATE TABLE training_attempts (
+ id BIGINT PRIMARY KEY AUTO_INCREMENT,training_run_id BIGINT NOT NULL,attempt_number INT NOT NULL,status VARCHAR(32) NOT NULL,config_json LONGTEXT,error_code VARCHAR(64),started_at TIMESTAMP NULL,finished_at TIMESTAMP NULL,
+ created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,UNIQUE KEY uk_training_attempt(training_run_id,attempt_number),FOREIGN KEY(training_run_id) REFERENCES training_runs(id));
 CREATE TABLE model_artifacts (
  id BIGINT PRIMARY KEY AUTO_INCREMENT,user_id BIGINT NOT NULL,training_run_id BIGINT,name VARCHAR(255) NOT NULL,version VARCHAR(64) NOT NULL,artifact_type VARCHAR(32) NOT NULL,
  base_model VARCHAR(500),finetuning_type VARCHAR(16),adapter_path TEXT,merged_model_path TEXT,checkpoint_path TEXT,metadata_json LONGTEXT,status VARCHAR(32) NOT NULL,
  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
- INDEX idx_models_user(user_id),FOREIGN KEY(user_id) REFERENCES users(id),FOREIGN KEY(training_run_id) REFERENCES training_runs(id));
+ UNIQUE KEY uk_model_name_version(user_id,name,version),INDEX idx_models_user(user_id),FOREIGN KEY(user_id) REFERENCES users(id),FOREIGN KEY(training_run_id) REFERENCES training_runs(id));
 CREATE TABLE model_deployments (
  id BIGINT PRIMARY KEY AUTO_INCREMENT,model_artifact_id BIGINT NOT NULL,deployment_name VARCHAR(200) NOT NULL,backend_type VARCHAR(64) NOT NULL,endpoint_url TEXT,status VARCHAR(32) NOT NULL,
  process_id BIGINT,config_json TEXT,started_at TIMESTAMP NULL,stopped_at TIMESTAMP NULL,error_message TEXT,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -52,3 +55,7 @@ CREATE TABLE messages (
  id BIGINT PRIMARY KEY AUTO_INCREMENT,conversation_id BIGINT NOT NULL,role VARCHAR(16) NOT NULL,content LONGTEXT NOT NULL,model_name VARCHAR(255),
  prompt_tokens INT,completion_tokens INT,latency_ms BIGINT,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
  INDEX idx_messages_conversation(conversation_id,id),FOREIGN KEY(conversation_id) REFERENCES conversations(id));
+CREATE TABLE task_outbox (
+ id BIGINT PRIMARY KEY AUTO_INCREMENT,task_id BIGINT NOT NULL,task_type VARCHAR(64) NOT NULL,reference_id BIGINT NOT NULL,payload LONGTEXT NOT NULL,status VARCHAR(32) NOT NULL,
+ attempts INT NOT NULL DEFAULT 0,next_attempt_at TIMESTAMP NOT NULL,locked_by VARCHAR(64),locked_at TIMESTAMP NULL,sent_at TIMESTAMP NULL,last_error TEXT,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+ INDEX idx_outbox_publish(status,next_attempt_at),INDEX idx_outbox_lease(status,locked_at));

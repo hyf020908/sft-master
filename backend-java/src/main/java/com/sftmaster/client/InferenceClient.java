@@ -1,13 +1,41 @@
 package com.sftmaster.client;
+
+import com.sftmaster.exception.BusinessException;
 import java.util.*;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
+
 @Component
 public class InferenceClient {
- private final RestClient client=RestClient.create();
+ private final RestClient client;
+ public InferenceClient(RestClient.Builder builder){this.client=builder.build();}
+
  @SuppressWarnings("unchecked")
- public Map<String,Object> chat(String endpoint,String model,List<Map<String,String>> messages){
-   return client.post().uri(endpoint.replaceAll("/$","")+"/chat/completions")
-     .body(Map.of("model",model,"messages",messages)).retrieve().body(Map.class);
+ public Map<String,Object> chat(Map<String,Object> config,List<Map<String,String>> messages){
+   String base=required(config,"baseUrl").replaceAll("/$","");
+   String endpoint=base.endsWith("/v1")?base+"/chat/completions":base+"/v1/chat/completions";
+   String model=String.valueOf(config.getOrDefault("modelName",config.get("servedModelName")));
+   if(model==null||model.equals("null")||model.isBlank())throw new BusinessException("INVALID_DEPLOYMENT_CONFIG","modelName is required");
+   String key=secret(config);
+   try{
+     var request=client.post().uri(endpoint).contentType(org.springframework.http.MediaType.APPLICATION_JSON);
+     if(key!=null)request=request.header("Authorization","Bearer "+key);
+     Object headers=config.get("headers");
+     if(headers instanceof Map<?,?> values)for(var entry:values.entrySet()){
+       String name=String.valueOf(entry.getKey());
+       if(name.equalsIgnoreCase("Host")||name.equalsIgnoreCase("Content-Length"))continue;
+       request=request.header(name,String.valueOf(entry.getValue()));
+     }
+     Map<String,Object> body=new LinkedHashMap<>();body.put("model",model);body.put("messages",messages);
+     body.put("temperature",config.getOrDefault("temperature",0));
+     return request.body(body).retrieve().body(Map.class);
+   }catch(Exception e){throw new BusinessException("INFERENCE_REQUEST_FAILED",e.getMessage());}
+ }
+ private String required(Map<String,Object> config,String key){Object value=config.get(key);if(value==null||String.valueOf(value).isBlank())throw new BusinessException("INVALID_DEPLOYMENT_CONFIG",key+" is required");return String.valueOf(value);}
+ private String secret(Map<String,Object> config){
+   Object env=config.get("apiKeyEnv");if(env!=null&&!String.valueOf(env).isBlank()){
+     String value=System.getenv(String.valueOf(env));if(value==null||value.isBlank())throw new BusinessException("MISSING_SECRET","environment variable "+env+" is not set");return value;
+   }
+   Object direct=config.get("apiKey");return direct==null||String.valueOf(direct).isBlank()?null:String.valueOf(direct);
  }
 }

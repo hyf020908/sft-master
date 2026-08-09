@@ -1,84 +1,187 @@
 from __future__ import annotations
+
+import asyncio
 from dataclasses import dataclass
 from enum import StrEnum
+import json
 from pathlib import Path
-from typing import Callable
-import json, math, random, subprocess, time
-from .config import TrainingConfig
+import re
+import os
+import signal
+import time
+from typing import Awaitable, Callable
+
+from .config import LlamaFactoryConfigBuilder, TrainingConfig
 
 
 class ErrorCategory(StrEnum):
-    CUDA_OOM = "CUDA_OOM"; NCCL_ERROR = "NCCL_ERROR"
-    DEPENDENCY_ERROR = "DEPENDENCY_ERROR"; INVALID_CONFIG = "INVALID_CONFIG"
-    DATASET_ERROR = "DATASET_ERROR"; PROCESS_EXIT_ERROR = "PROCESS_EXIT_ERROR"
-    CANCELED = "CANCELED"; UNKNOWN = "UNKNOWN"
+    CUDA_OOM = "CUDA_OOM"
+    NCCL_ERROR = "NCCL_ERROR"
+    DEPENDENCY_ERROR = "DEPENDENCY_ERROR"
+    INVALID_CONFIG = "INVALID_CONFIG"
+    DATASET_ERROR = "DATASET_ERROR"
+    PROCESS_EXIT_ERROR = "PROCESS_EXIT_ERROR"
+    CANCELED = "CANCELED"
+    UNKNOWN = "UNKNOWN"
 
 
 class TrainingLogParser:
     @staticmethod
     def classify(text: str) -> ErrorCategory:
         value = text.lower()
-        if "out of memory" in value or "cuda oom" in value: return ErrorCategory.CUDA_OOM
-        if "nccl" in value: return ErrorCategory.NCCL_ERROR
-        if "no module named" in value or "command not found" in value: return ErrorCategory.DEPENDENCY_ERROR
-        if "invalid config" in value: return ErrorCategory.INVALID_CONFIG
-        if "dataset" in value and ("invalid" in value or "not found" in value): return ErrorCategory.DATASET_ERROR
-        if "cancel" in value: return ErrorCategory.CANCELED
-        return ErrorCategory.UNKNOWN
+        if "out of memory" in value or "cuda oom" in value:
+            return ErrorCategory.CUDA_OOM
+        if "nccl" in value:
+            return ErrorCategory.NCCL_ERROR
+        if "no module named" in value or "command not found" in value or "no such file or directory" in value:
+            return ErrorCategory.DEPENDENCY_ERROR
+        if "invalid config" in value or "validation error" in value:
+            return ErrorCategory.INVALID_CONFIG
+        if "dataset" in value and ("invalid" in value or "not found" in value):
+            return ErrorCategory.DATASET_ERROR
+        if "cancel" in value or "terminated" in value:
+            return ErrorCategory.CANCELED
+        return ErrorCategory.PROCESS_EXIT_ERROR
 
-
-class LlamaFactoryCommandRunner:
-    def __init__(self, executable: str = "llamafactory-cli"): self.executable = executable
-    def run(self, config_path: Path, log_path: Path) -> int:
-        if config_path.suffix not in {".yaml", ".yml"} or not config_path.is_file():
-            raise ValueError("a generated YAML config is required")
-        with log_path.open("w", encoding="utf-8") as log:
-            result = subprocess.run([self.executable, "train", str(config_path.resolve())],
-                                    stdout=log, stderr=subprocess.STDOUT, check=False)
-        return result.returncode
+    @staticmethod
+    def metric(line: str) -> dict | None:
+        # Transformers/LLaMA-Factory prints Python dicts or JSON log records.
+        candidates = re.findall(r"\{[^{}]+\}", line)
+        for raw in reversed(candidates):
+            try:
+                value = json.loads(raw.replace("'", '"'))
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(value, dict) or not any(k in value for k in ("loss", "eval_loss", "train_loss")):
+                continue
+            result = {
+                "step": int(value.get("step", 0)),
+                "trainLoss": value.get("loss", value.get("train_loss")),
+                "evalLoss": value.get("eval_loss"),
+                "learningRate": value.get("learning_rate"),
+                "epoch": value.get("epoch"),
+            }
+            return {k: v for k, v in result.items() if v is not None}
+        return None
 
 
 @dataclass
 class TrainingResult:
     output_path: Path
     log_path: Path
+    generated_config_path: Path
     metrics: list[dict]
     attempts: list[dict]
 
 
-class MockTrainer:
-    def __init__(self, steps: int = 12, delay_ms: int = 10):
-        self.steps, self.delay_ms = steps, delay_ms
+ProgressCallback = Callable[[dict], Awaitable[None]]
+CancelChecker = Callable[[], Awaitable[bool]]
 
-    def train(self, config: TrainingConfig, progress: Callable[[dict], None] | None = None,
-              fail_first_oom: bool = False) -> TrainingResult:
-        output = Path(config.output_dir); output.mkdir(parents=True, exist_ok=True)
-        log_path, attempts, current = output / "trainer.log", [], config.model_copy(deep=True)
+
+class TrainingCanceled(RuntimeError):
+    pass
+
+
+class LlamaFactoryTrainer:
+    def __init__(self, executable: str = "llamafactory-cli"):
+        self.executable = executable
+
+    async def train(
+        self,
+        config: TrainingConfig,
+        generated_dir: Path,
+        progress: ProgressCallback | None = None,
+        canceled: CancelChecker | None = None,
+    ) -> TrainingResult:
+        current = config.model_copy(deep=True)
+        attempts: list[dict] = []
+        all_metrics: list[dict] = []
+        log_path = generated_dir / "trainer.log"
+        yaml_path = generated_dir / "training.yaml"
         for attempt in range(1, config.max_retries + 2):
+            yaml_path, _ = LlamaFactoryConfigBuilder().build(current, generated_dir)
             started = time.time()
-            if fail_first_oom and attempt == 1:
-                attempts.append({"attempt": attempt, "config": current.model_dump(),
-                                 "error": "CUDA_OOM", "startedAt": started, "finishedAt": time.time()})
-                if attempt > config.max_retries: raise RuntimeError("CUDA out of memory")
-                current.per_device_train_batch_size = max(1, current.per_device_train_batch_size // 2)
-                current.gradient_accumulation_steps *= 2
-                current.gradient_checkpointing = True
-                continue
-            rng, metrics = random.Random(42 + attempt), []
-            with log_path.open("w", encoding="utf-8") as log:
-                for step in range(1, self.steps + 1):
-                    loss = round(2.4 * math.exp(-step / self.steps) + rng.uniform(-.025, .025), 4)
-                    metric = {"step": step, "totalSteps": self.steps, "progress": round(step * 100 / self.steps, 2),
-                              "trainLoss": loss, "evalLoss": round(loss + .12, 4),
-                              "learningRate": current.learning_rate * (1-step/(self.steps+1)),
-                              "tokensPerSecond": 1000 + step * 4, "samplesPerSecond": 12 + step / 10}
-                    metrics.append(metric); log.write(json.dumps(metric) + "\n")
-                    if progress: progress(metric)
-                    if self.delay_ms: time.sleep(self.delay_ms / 1000)
-            checkpoint = output / f"checkpoint-{self.steps}"; checkpoint.mkdir(exist_ok=True)
-            (checkpoint / "adapter_model.safetensors").write_bytes(b"MOCK")
-            (output / "model_metadata.json").write_text(json.dumps({"mock": True, "steps": self.steps}), encoding="utf-8")
-            attempts.append({"attempt": attempt, "config": current.model_dump(), "error": None,
-                             "startedAt": started, "finishedAt": time.time()})
-            return TrainingResult(output, log_path, metrics, attempts)
+            outcome = await self._run_once(yaml_path, log_path, progress, canceled)
+            all_metrics.extend(outcome[1])
+            if outcome[0] == 0:
+                attempts.append({"attempt": attempt, "config": current.model_dump(mode="json"),
+                                 "error": None, "startedAt": started, "finishedAt": time.time()})
+                metrics = self._trainer_state_metrics(Path(current.output_dir)) or all_metrics
+                return TrainingResult(Path(current.output_dir), log_path, yaml_path, metrics, attempts)
+            category, tail = outcome[2], outcome[3]
+            attempts.append({"attempt": attempt, "config": current.model_dump(mode="json"),
+                             "error": category.value, "startedAt": started, "finishedAt": time.time()})
+            if category != ErrorCategory.CUDA_OOM or attempt > config.max_retries:
+                raise RuntimeError(f"LLaMA-Factory failed ({category.value}): {tail[-2000:]}")
+            current.per_device_train_batch_size = max(1, current.per_device_train_batch_size // 2)
+            current.gradient_accumulation_steps *= 2
+            current.gradient_checkpointing = True
         raise RuntimeError("training exhausted retries")
+
+    async def _run_once(
+        self, config_path: Path, log_path: Path,
+        progress: ProgressCallback | None, canceled: CancelChecker | None,
+    ) -> tuple[int, list[dict], ErrorCategory, str]:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            process = await asyncio.create_subprocess_exec(
+                self.executable, "train", str(config_path.resolve()),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError(f"LLaMA-Factory executable not found: {self.executable}") from exc
+        metrics: list[dict] = []
+        tail: list[str] = []
+        with log_path.open("a", encoding="utf-8") as log:
+            while True:
+                if canceled and await canceled():
+                    os.killpg(process.pid, signal.SIGTERM)
+                    try:
+                        await asyncio.wait_for(process.wait(), timeout=15)
+                    except asyncio.TimeoutError:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        await process.wait()
+                    raise TrainingCanceled("training canceled by user")
+                try:
+                    raw = await asyncio.wait_for(process.stdout.readline(), timeout=1)
+                except asyncio.TimeoutError:
+                    if process.returncode is not None:
+                        break
+                    continue
+                if not raw:
+                    break
+                line = raw.decode("utf-8", errors="replace")
+                log.write(line)
+                log.flush()
+                tail.append(line)
+                tail = tail[-200:]
+                metric = TrainingLogParser.metric(line)
+                if metric:
+                    metrics.append(metric)
+                    if progress:
+                        await progress(metric)
+        code = await process.wait()
+        text = "".join(tail)
+        return code, metrics, TrainingLogParser.classify(text), text
+
+    @staticmethod
+    def _trainer_state_metrics(output: Path) -> list[dict]:
+        states = sorted(output.rglob("trainer_state.json")) if output.exists() else []
+        if not states:
+            return []
+        try:
+            history = json.loads(states[-1].read_text(encoding="utf-8")).get("log_history", [])
+        except (OSError, json.JSONDecodeError):
+            return []
+        result = []
+        for value in history:
+            if not isinstance(value, dict):
+                continue
+            metric = {
+                "step": value.get("step"), "trainLoss": value.get("loss", value.get("train_loss")),
+                "evalLoss": value.get("eval_loss"), "learningRate": value.get("learning_rate"),
+                "epoch": value.get("epoch"),
+            }
+            result.append({k: v for k, v in metric.items() if v is not None})
+        return result

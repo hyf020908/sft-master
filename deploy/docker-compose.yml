@@ -37,7 +37,9 @@ services:
       JAVA_BACKEND_URL: http://backend-java:8080
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-internal-token}
       SFT_STORAGE_ROOT: /storage
-      SFT_MOCK_MODE: "true"
+      LLAMAFACTORY_CLI: ${LLAMAFACTORY_CLI:-llamafactory-cli}
+      TASK_CONSUMER_NAME: ${TASK_CONSUMER_NAME:-worker-1}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
     volumes: ["../storage:/storage"]
     ports: ["8000:8000"]
     depends_on:

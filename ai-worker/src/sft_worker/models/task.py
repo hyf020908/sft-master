@@ -10,6 +10,7 @@ class TaskType(StrEnum):
     DEPLOY = "DEPLOY"
     STOP_DEPLOYMENT = "STOP_DEPLOYMENT"
     EVALUATE = "EVALUATE"
+    CANCEL_TRAINING = "CANCEL_TRAINING"
 
 
 class TaskMessage(BaseModel):
@@ -18,6 +19,7 @@ class TaskMessage(BaseModel):
     referenceId: int
     payload: dict = Field(default_factory=dict)
     createdAt: datetime = Field(default_factory=datetime.utcnow)
+    retries: int = Field(0, ge=0)
 
     @field_validator("payload", mode="before")
     @classmethod

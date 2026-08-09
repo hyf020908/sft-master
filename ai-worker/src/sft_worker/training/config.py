@@ -42,10 +42,19 @@ class TrainingConfig(BaseModel):
 class LlamaFactoryConfigBuilder:
     def build(self, config: TrainingConfig, directory: Path) -> tuple[Path, Path | None]:
         directory.mkdir(parents=True, exist_ok=True)
+        dataset_path = Path(config.dataset).resolve()
+        if not dataset_path.is_file():
+            raise ValueError(f"normalized dataset does not exist: {dataset_path}")
+        dataset_name = "sft_master_dataset"
+        (directory / "dataset_info.json").write_text(json.dumps({dataset_name: {
+            "file_name": str(dataset_path),
+            "columns": {"prompt": "instruction", "query": "input", "response": "output"},
+        }}, indent=2), encoding="utf-8")
         data = {
             "model_name_or_path": config.model_name_or_path, "stage": "sft", "do_train": True,
             "finetuning_type": "lora" if config.finetuning_type in {"LORA", "QLORA"} else "full",
-            "dataset": config.dataset, "template": config.template, "cutoff_len": config.cutoff_len,
+            "dataset": dataset_name, "dataset_dir": str(directory.resolve()),
+            "template": config.template, "cutoff_len": config.cutoff_len,
             "learning_rate": config.learning_rate, "num_train_epochs": config.num_train_epochs,
             "per_device_train_batch_size": config.per_device_train_batch_size,
             "gradient_accumulation_steps": config.gradient_accumulation_steps,

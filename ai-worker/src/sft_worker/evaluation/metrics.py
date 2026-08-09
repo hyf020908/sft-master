@@ -1,6 +1,4 @@
 from __future__ import annotations
-from collections import Counter
-from difflib import SequenceMatcher
 import json
 
 
@@ -22,8 +20,17 @@ def length_ratio(prediction: str, reference: str) -> float | None:
 
 
 def rouge_l(prediction: str, reference: str) -> float:
-    if not prediction or not reference: return 0.0
-    return SequenceMatcher(None, prediction, reference).ratio()
+    if not prediction or not reference:
+        return 0.0
+    previous = [0] * (len(reference) + 1)
+    for predicted in prediction:
+        current = [0]
+        for index, expected in enumerate(reference, 1):
+            current.append(previous[index - 1] + 1 if predicted == expected else max(previous[index], current[-1]))
+        previous = current
+    lcs = previous[-1]
+    precision, recall = lcs / len(prediction), lcs / len(reference)
+    return 2 * precision * recall / (precision + recall) if precision + recall else 0.0
 
 
 def structured_json_metrics(text: str, reference: str | None, required_fields: list[str]) -> dict:
