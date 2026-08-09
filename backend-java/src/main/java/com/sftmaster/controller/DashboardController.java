@@ -1,0 +1,25 @@
+package com.sftmaster.controller;
+import com.sftmaster.common.ApiResponse;
+import java.util.*;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.web.bind.annotation.*;
+@RestController @RequestMapping("/api/dashboard")
+public class DashboardController {
+ private final JdbcTemplate db;
+ public DashboardController(JdbcTemplate db){this.db=db;}
+ @GetMapping("/stats") public ApiResponse<?> stats(){
+  Map<String,Object> s=new LinkedHashMap<>();
+  s.put("users",count("users"));
+  s.put("datasets",count("datasets"));
+  s.put("experiments",count("experiments"));
+  s.put("trainingRuns",count("training_runs"));
+  s.put("modelArtifacts",count("model_artifacts"));
+  s.put("deployments",count("model_deployments"));
+  s.put("conversations",count("conversations"));
+  s.put("evaluations",count("evaluation_runs"));
+  s.put("activeTrainings",db.queryForObject("select count(*) from training_runs where status in ('QUEUED','PREPARING','RUNNING','EVALUATING','REGISTERING')",Long.class));
+  s.put("activeDeployments",db.queryForObject("select count(*) from model_deployments where status='RUNNING'",Long.class));
+  return ApiResponse.ok(s);
+ }
+ private long count(String table){Long c=db.queryForObject("select count(*) from "+table,Long.class);return c==null?0:c;}
+}
