@@ -26,23 +26,40 @@ flowchart LR
 
 目录职责：
 
-- `backend-java/`：REST API、Bean Validation、状态机、乐观并发控制、Transactional Outbox、Redis 发布、推理转发与幂等回调。`src/main/resources/static/` 下为 Web 前端（SPA）。
-- `ai-worker/`：Redis Consumer Group、PEL 超时认领、Pydantic 二次校验、数据转换、训练/部署子进程、推理评测、Judge、报告与图表。
+- `backend-java/`：REST API、Bean Validation、状态机、数据库行锁与条件更新、Transactional Outbox、Redis 发布、推理转发与事务幂等回调。`src/main/resources/static/` 下为 Web 前端（SPA）。
+- `ai-worker/`：Redis Consumer Group、任务租约与心跳、PEL 超时认领、Pydantic 二次校验、数据转换、训练/部署子进程、推理评测、Judge、报告与图表。
 - `deploy/mysql/init.sql`：用户、数据集、实验、训练 Run/Attempt、模型、部署、评测、会话和 Outbox 表。
 - `storage/`：数据集、日志、checkpoint、模型、报告和图表。Java 写业务元数据，Worker 写 AI 产物。
 
 训练请求的完整链路如下：
 
 1. 客户端携带 `X-User-Id` 和 `Idempotency-Key` 请求 `POST /api/experiments/{id}/training-runs`。
-2. Java 校验用户归属、数据集状态、训练参数与 LoRA/QLoRA 组合，在 MySQL 创建 `QUEUED` 的 `training_run`，并在同一事务写 `task_outbox`。`(experiment_id, idempotency_key)` 唯一约束让重复请求返回原 Run。
-3. Outbox 发布器以租约批量认领事件，写入 Redis Stream，成功后标记 `SENT`；失败按指数退避重试。即使发布后进程在标记前崩溃而重复投递，业务抢占仍会阻止重复执行。
-4. Worker 通过 Consumer Group 获取消息，用 `TaskMessage`、`TrainingConfig` 做第二次校验，并调用 Java 条件更新：仅 `QUEUED/INTERRUPTED` 状态能变为 `PREPARING` 并记录 `worker_id`。未抢到执行权的 Worker 直接跳过。
+2. Java 校验用户归属、数据集状态、训练参数与 LoRA/QLoRA 组合，在 MySQL 创建 `QUEUED` 的 `training_run`，并在同一事务写 `task_outbox`。实验行锁、锁定读取和 `(experiment_id, idempotency_key)` 唯一约束共同保证并发重复请求返回原 Run，Run 编号按现有最大编号递增。
+3. Outbox 发布器为每次认领生成独立租约令牌，成功与失败都校验当前令牌；Redis 使用 Lua 按 `outboxId` 原子发布去重，成功后标记 `SENT`，失败按指数退避重试。
+4. Worker 通过 Consumer Group 获取消息，先取得业务资源的 Redis 租约，再向 Java 抢占执行权并记录 `worker_id`、`execution_token`。Java 在业务行锁内验证当前 Redis 租约，Worker 对配置做第二次校验。普通任务从 `QUEUED/INTERRUPTED` 进入执行状态；重投和 PEL 恢复也必须重新抢占，替换失效的执行令牌。
 5. Worker 生成 `dataset_info.json`、`training.yaml` 和可选 DeepSpeed JSON，以参数数组启动 `llamafactory-cli train <absolute-training.yaml>`。训练运行在独立进程组中，stdout/stderr 写日志，退出码和指标被采集。
-6. 进度、Attempt、产物和最终状态通过带唯一 `eventId` 的短 HTTP 回调写回 Java；Redis 键保证回调幂等，Python 不直接连接 MySQL。
+6. 进度、Attempt、产物和最终状态通过带 `eventId`、执行令牌和 Worker 身份的短 HTTP 回调写回 Java。`callback_events` 与业务更新在同一数据库事务中提交；数据库写入失败会一起回滚，HTTP 重试复用事件 ID，旧执行的回调被拒绝。Python 不直接连接 MySQL。
 
-Redis Stream 用于解耦小时级任务与 HTTP 生命周期，并提供竞争消费、削峰填谷和 PEL 故障恢复。ACK 只在处理完成或已安排重投后发送；Worker 启动时通过 `XAUTOCLAIM` 接管超时 Pending 消息。Consumer Group 本身不等于业务幂等，真正的执行权由数据库条件更新保证。
+Redis Stream 用于解耦小时级任务与 HTTP 生命周期，并提供竞争消费、削峰填谷和 PEL 故障恢复。Worker 每次只预取一条消息，持续扫描 `XAUTOCLAIM`；执行期间以心跳同时刷新 PEL 和资源租约。成功后确认所有权再 ACK，重投或死信写入与 ACK 使用同一 Lua 脚本，避免先 ACK 后入队造成消息丢失。非法消息隔离到死信流，传输失败保留 Pending；终态失败回调未成功时也保留消息以便恢复。
 
 训练主状态为 `CREATED → QUEUED → VALIDATING → PREPARING → RUNNING → EVALUATING/REGISTERING → SUCCEEDED`。执行阶段可进入 `FAILED`；取消先以带 `version` 和预期旧状态的条件更新进入 `CANCEL_REQUESTED`，Worker 轮询取消键，对训练进程组先发 SIGTERM，超时后发 SIGKILL，再回调 `CANCELED`；可恢复的失联任务使用 `INTERRUPTED → QUEUED/PREPARING`。实际链路会跳过已经在数据集上传阶段完成的校验状态。
+
+## 并发控制与故障恢复
+
+| 场景 | 处理机制 |
+|---|---|
+| 并发创建训练、上传版本 | 数据库行锁保护编号分配，锁定读取避免 MySQL 旧快照；上传使用独立文件并在事务回滚后删除自身文件 |
+| 重复投递、超时回收、迟到回调 | 资源租约、PEL 所有权检查和数据库执行令牌共同保护任务；每次执行使用独立的配置、checkpoint 和报告目录 |
+| 发布后数据库更新失败、发布租约过期 | 按 Outbox ID 原子去重；成功和失败路径均以认领令牌进行条件更新，过期发布者无法覆盖新的认领 |
+| 并发取消或停止、状态回调乱序 | 重复请求返回现有状态，仅写一条命令；取消标志在已提交的 Outbox 发布阶段写入；回调校验执行身份和预期状态，防止终态被覆盖或进度倒退 |
+| 多 Worker 部署与停止 | 每个 Worker 使用独立运行身份；托管部署的停止消息发送到所属 Worker 的定向 Stream；进程身份同时校验部署 ID 与 PID，重复停止保持幂等 |
+| 同一会话同时发送消息 | 会话行锁串行化完整对话轮次，读取前一轮已提交历史；不同会话可并行推理，推理失败回滚本轮消息 |
+| 子进程异常、任务取消、Worker 关闭 | 训练清理进程组并回收子进程；部署启动超时和取消清理已创建进程与日志句柄；消费协程意外退出会停止 HTTP 服务，避免返回失真的健康状态 |
+| 并发生成评测图表 | 每张图使用独立 Figure，渲染锁保护 Matplotlib 共享状态；数据处理和报告生成移出事件循环，避免阻塞任务心跳 |
+
+评测创建会校验部署和数据集归属、数据集有效状态；批量回调及样本写入采用同一事务，失败不会留下已完成状态与部分样本。部署名称在 `QUEUED/STARTING/RUNNING/STOPPING` 状态下通过数据库唯一约束保留，确认停止后才允许复用。托管部署还按公开端点的 `host:port` 保留唯一归属，避免不同部署同时启动时健康检查误读另一个服务；路径、尾斜杠和默认端口差异不会绕过约束。DNS 别名和不同反向代理地址不自动合并，外部托管端点允许共享。
+
+推理连接和读取超时分别由 `INFERENCE_CONNECT_TIMEOUT_MS`（默认 5000）与 `INFERENCE_READ_TIMEOUT_MS`（默认 60000）配置，防止外部端点长期占用会话锁和数据库连接。`TASK_CLAIM_IDLE_MS`（默认 60000）同时控制 Pending 回收阈值和资源租约，心跳间隔为其三分之一。
 
 ## 环境准备
 
@@ -66,6 +83,8 @@ Compose 可以启动 MySQL、Redis、Java 和 Worker 基础容器：
 docker compose -f deploy/docker-compose.yml up -d --build
 docker compose -f deploy/docker-compose.yml down
 ```
+
+Compose 的 Redis 使用独立持久卷和 AOF，默认 `REDIS_APPEND_FSYNC=always`，防止容器重建丢失已发布任务、Pending 和执行租约。可根据磁盘吞吐改为 `everysec`，但异常断电时会有最近约一秒写入丢失的窗口。外部 Redis 也需配置持久化、备份和保留策略；Outbox 已标记 `SENT` 的事件不会自动从数据库重建丢失的 Stream。
 
 基础 Worker 镜像只安装项目运行依赖。GPU 环境应基于 NVIDIA CUDA 镜像构建自己的 Worker 镜像并安装匹配的 LLaMA-Factory/vLLM，然后在 Compose 中覆盖 `ai-worker.image` 或 `build`。
 
@@ -286,9 +305,9 @@ curl -s -X POST -H 'X-User-Id: 1' -H 'Idempotency-Key: experiment-1-run-1' \
 ## 测试与清理
 
 ```bash
-make test                 # Java 与 Python 单元测试
-make regression-test     # 关键工作流回归测试
-make integration-test    # MySQL/Redis 集成测试，需要 Docker
+make test                 # Java/Python 单元、数据库并发及故障回归测试
+make regression-test     # 单元测试与关键工作流回归测试
+make integration-test    # MySQL 8 并发回归，需要可运行的 Docker
 make smoke               # 真实全链路，需要模型、训练和推理端点配置
 make clean               # 删除编译、字节码、pytest 与打包缓存
 make clean-all           # 额外清空 storage 运行产物，保留 .gitkeep
@@ -296,10 +315,33 @@ make clean-all           # 额外清空 storage 运行产物，保留 .gitkeep
 
 单元与回归测试使用进程级临时目录和本地协议替身隔离外部服务，不下载模型、不访问公网，也不会改变生产执行路径。`scripts/e2e-smoke.sh` 要求设置 `MODEL_ENDPOINT`、`MODEL_NAME`，并确保 `BASE_MODEL` 可被训练节点访问。
 
+新增并发与故障测试覆盖训练幂等和编号分配、同名部署冲突、重复取消/停止、会话历史顺序、上传回滚、评测事务、回调重放与执行令牌隔离、Outbox 租约过期、消费重投与所有权丢失、子进程取消清理和多线程图表一致性。Java 默认使用 H2 的真实事务与多线程验证；MySQL 集成测试使用原始 DDL 和默认隔离级别，验证 MySQL 的锁定读取行为。
+
+真实 Redis 协议测试可指定本地 Redis 7 可执行文件，测试会启动并关闭独立临时实例，不连接业务 Redis：
+
+```bash
+SFT_TEST_REDIS_SERVER="$(command -v redis-server)" make test
+```
+
+Java 的真实 Redis 测试需显式设置 `SFT_TEST_REDIS_SERVER`；Python 还会尝试查找 PATH 中的 `redis-server`，找不到时跳过。Docker 不可用时跳过 MySQL 容器测试。跳过这些测试不代表已验证对应服务的实际行为。`make clean` 清理编译和测试缓存；`make clean-all` 还会删除存储中的运行产物，执行前应确认这些产物不再需要。
+
+## 已有数据库升级
+
+新实例使用 `deploy/mysql/init.sql`。已有实例需备份数据库，停止 API 写入和 Worker，检查迁移脚本中的同名活动部署预检结果并处理冲突，然后在目标数据库中执行：
+
+```bash
+mysql -u <user> -p <database> < deploy/mysql/migrations/001_concurrency.sql
+mysql -u <user> -p <database> < deploy/mysql/migrations/002_managed_endpoint.sql
+```
+
+按 `001 → 002` 顺序升级：第一步新增任务执行令牌、数据集/部署/评测的 Worker 身份、回调事件表和活动部署名唯一约束；第二步回填托管端点并增加活动端点唯一约束。执行前还需处理第二步预检返回的重复端点和无效配置。脚本各执行一次；数据库、Java 和 Worker 必须同步升级，不能混用旧回调协议。升级前应完成或终止在途任务，并回收托管部署进程，避免旧 Worker 身份和 Pending 消息遗留。
+
 ## 生产注意事项
 
-- Transactional Outbox 提供 MySQL 到 Redis 的至少一次投递，不承诺恰好一次；数据库执行权抢占、幂等回调和唯一约束共同处理重复。
+- Transactional Outbox 提供 MySQL 到 Redis 的至少一次投递，不承诺恰好一次；发布去重键保留 7 天，超过期限的重复投递仍由任务执行权、事务幂等回调和唯一约束处理。
 - 当前调度单位是 Worker 进程。多 GPU/多租户生产环境应增加资源配额、调度队列、节点标签、心跳、孤儿进程回收和可观测性。
+- 托管部署的进程句柄属于启动它的 Worker。宿主机失联、Worker 被强制杀死或重启后的部署接管仍需进程监督器或容器编排；平台不会按未知 PID 终止其他机器或本机无关进程。
+- Worker 关闭时先终止托管进程再通知控制面。通知持续失败或宿主硬退出后，部署状态仍需健康检查或运维核对；定向停止队列不能自动接管已消失的 Worker。
 - 文件系统适合单机或共享卷；多节点建议替换为对象存储，并对模型 manifest 做校验和与版本管理。
 - 对话当前为非流式 OpenAI-Compatible 调用。生产应增加 TLS、超时/熔断、限流、审计、SSE 流式转发和密钥轮换。
 - 数据库初始化脚本面向新实例。升级已有数据库时，应先备份并用迁移工具应用等价 DDL。

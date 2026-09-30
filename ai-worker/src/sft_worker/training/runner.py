@@ -99,14 +99,14 @@ class LlamaFactoryTrainer:
         log_path = generated_dir / "trainer.log"
         yaml_path = generated_dir / "training.yaml"
         for attempt in range(1, config.max_retries + 2):
-            yaml_path, _ = LlamaFactoryConfigBuilder().build(current, generated_dir)
+            yaml_path, _ = await asyncio.to_thread(LlamaFactoryConfigBuilder().build, current, generated_dir)
             started = time.time()
             outcome = await self._run_once(yaml_path, log_path, progress, canceled)
             all_metrics.extend(outcome[1])
             if outcome[0] == 0:
                 attempts.append({"attempt": attempt, "config": current.model_dump(mode="json"),
                                  "error": None, "startedAt": started, "finishedAt": time.time()})
-                metrics = self._trainer_state_metrics(Path(current.output_dir)) or all_metrics
+                metrics = await asyncio.to_thread(self._trainer_state_metrics, Path(current.output_dir)) or all_metrics
                 return TrainingResult(Path(current.output_dir), log_path, yaml_path, metrics, attempts)
             category, tail = outcome[2], outcome[3]
             attempts.append({"attempt": attempt, "config": current.model_dump(mode="json"),
@@ -123,47 +123,75 @@ class LlamaFactoryTrainer:
         progress: ProgressCallback | None, canceled: CancelChecker | None,
     ) -> tuple[int, list[dict], ErrorCategory, str]:
         log_path.parent.mkdir(parents=True, exist_ok=True)
+        spawning = asyncio.create_task(asyncio.create_subprocess_exec(
+            self.executable, "train", str(config_path.resolve()),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
+        ))
         try:
-            process = await asyncio.create_subprocess_exec(
-                self.executable, "train", str(config_path.resolve()),
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-                start_new_session=True,
-            )
+            process = await asyncio.shield(spawning)
+        except asyncio.CancelledError:
+            # Cancellation can arrive after the OS has spawned the process but
+            # before asyncio returns its handle. Retrieve and reap that handle.
+            try:
+                process = await spawning
+            except FileNotFoundError:
+                pass
+            else:
+                await self._terminate(process)
+            raise
         except FileNotFoundError as exc:
             raise RuntimeError(f"LLaMA-Factory executable not found: {self.executable}") from exc
         metrics: list[dict] = []
         tail: list[str] = []
-        with log_path.open("a", encoding="utf-8") as log:
-            while True:
-                if canceled and await canceled():
-                    os.killpg(process.pid, signal.SIGTERM)
+        try:
+            with log_path.open("a", encoding="utf-8") as log:
+                while True:
+                    if canceled and await canceled():
+                        raise TrainingCanceled("training canceled by user")
                     try:
-                        await asyncio.wait_for(process.wait(), timeout=15)
+                        raw = await asyncio.wait_for(process.stdout.readline(), timeout=1)
                     except asyncio.TimeoutError:
-                        os.killpg(process.pid, signal.SIGKILL)
-                        await process.wait()
-                    raise TrainingCanceled("training canceled by user")
-                try:
-                    raw = await asyncio.wait_for(process.stdout.readline(), timeout=1)
-                except asyncio.TimeoutError:
-                    if process.returncode is not None:
+                        if process.returncode is not None:
+                            break
+                        continue
+                    if not raw:
                         break
-                    continue
-                if not raw:
-                    break
-                line = raw.decode("utf-8", errors="replace")
-                log.write(line)
-                log.flush()
-                tail.append(line)
-                tail = tail[-200:]
-                metric = TrainingLogParser.metric(line)
-                if metric:
-                    metrics.append(metric)
-                    if progress:
-                        await progress(metric)
-        code = await process.wait()
+                    line = raw.decode("utf-8", errors="replace")
+                    log.write(line)
+                    log.flush()
+                    tail.append(line)
+                    tail = tail[-200:]
+                    metric = TrainingLogParser.metric(line)
+                    if metric:
+                        metrics.append(metric)
+                        if progress:
+                            await progress(metric)
+            code = await process.wait()
+        finally:
+            # Callback errors, checker errors and worker cancellation must all
+            # reap the child before another delivery is allowed to train.
+            if process.returncode is None:
+                await self._terminate(process)
         text = "".join(tail)
         return code, metrics, TrainingLogParser.classify(text), text
+
+    @staticmethod
+    async def _terminate(process: asyncio.subprocess.Process) -> None:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            # Drain stdout during cleanup: wait() alone can deadlock when a
+            # verbose child fills its pipe after progress reporting fails.
+            await asyncio.wait_for(process.communicate(), timeout=15)
+        except asyncio.TimeoutError:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            await process.communicate()
 
     @staticmethod
     def _trainer_state_metrics(output: Path) -> list[dict]:

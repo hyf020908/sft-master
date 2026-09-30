@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -20,6 +21,10 @@ logger = logging.getLogger(__name__)
 CancelCheckerFactory = Callable[[int], Awaitable[bool]]
 
 
+class WorkerStopped(RuntimeError):
+    pass
+
+
 class TaskHandlers:
     def __init__(
         self,
@@ -38,6 +43,8 @@ class TaskHandlers:
         self.inference = inference
         self.worker_id = worker_id
         self.cancel_checker = cancel_checker
+        self._deployment_handles: dict[int, tuple[str, dict]] = {}
+        self._deployment_tasks: dict[int, TaskMessage] = {}
 
     async def handle(self, task: TaskMessage):
         if task.taskType == TaskType.VALIDATE_DATASET:
@@ -55,11 +62,64 @@ class TaskHandlers:
         raise ValueError(f"unsupported task {task.taskType}")
 
     async def failed(self, task: TaskMessage, error: Exception) -> None:
+        previous = self._deployment_handles.get(task.referenceId)
+        if (task.taskType == TaskType.DEPLOY and previous and previous[0] != "EXTERNAL_OPENAI_COMPATIBLE"
+                and not isinstance(error, WorkerStopped)):
+            owned_task = self._deployment_tasks[task.referenceId]
+            if owned_task.executionToken == task.executionToken:
+                # Do not release the active endpoint reservation while a ready
+                # server from an exhausted delivery is still running.
+                await self.deployments.stop(*previous)
+                self._deployment_handles.pop(task.referenceId, None)
+                self._deployment_tasks.pop(task.referenceId, None)
         payload = {
             "resourceType": self._resource_type(task.taskType),
             "errorCode": type(error).__name__, "errorMessage": str(error),
         }
-        await self.callback.post(f"/internal/tasks/{task.taskId}/failed", str(uuid.uuid4()), payload)
+        await self._post(task, f"/internal/tasks/{task.taskId}/failed", payload)
+
+    def retry_stream(self, task: TaskMessage, namespace: str) -> str | None:
+        previous = self._deployment_handles.get(task.referenceId)
+        if task.taskType == TaskType.DEPLOY and previous and previous[0] != "EXTERNAL_OPENAI_COMPATIBLE":
+            owned_task = self._deployment_tasks[task.referenceId]
+            if owned_task.executionToken == task.executionToken:
+                # A ready server's handle exists only on its owning host. Keep
+                # its callback retry there so another worker cannot spawn it.
+                return f"{namespace}:worker:{self.worker_id}"
+        return None
+
+    async def abandon(self, task: TaskMessage) -> None:
+        if task.taskType != TaskType.DEPLOY:
+            return
+        owned_task = self._deployment_tasks.get(task.referenceId)
+        previous = self._deployment_handles.get(task.referenceId)
+        if (not previous or not owned_task or owned_task.executionToken != task.executionToken
+                or previous[0] == "EXTERNAL_OPENAI_COMPATIBLE"):
+            return
+        await self.deployments.stop(*previous)
+        self._deployment_handles.pop(task.referenceId, None)
+        self._deployment_tasks.pop(task.referenceId, None)
+        try:
+            await self.failed(task, WorkerStopped("deployment execution ownership lost"))
+        except Exception:
+            logger.exception("unable to report abandoned deployment %s", task.referenceId)
+
+    async def _post(self, task: TaskMessage, path: str, payload: dict):
+        body = {
+            **payload, "workerId": self.worker_id, "executionToken": task.executionToken,
+            "resourceType": self._resource_type(task.taskType), "referenceId": task.referenceId,
+            "taskType": task.taskType.value,
+        }
+        # A retry after a lost HTTP response reuses the same event within this
+        # execution, while a recovered execution has a different fencing token.
+        event = str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(
+            [path, body], sort_keys=True, default=str,
+        )))
+        return await self.callback.post(path, event, body)
+
+    @staticmethod
+    def _execution_directory(task: TaskMessage) -> str:
+        return task.executionToken or "unclaimed"
 
     @staticmethod
     def _resource_type(task_type: TaskType) -> str:
@@ -73,32 +133,30 @@ class TaskHandlers:
     async def validate(self, task: TaskMessage):
         if not await self._claim(task, "DATASET_VERSION"):
             return
-        normalized, report_path, report = validate_and_normalize(
-            Path(task.payload["filePath"]), self.storage_root / "datasets" / str(task.referenceId)
+        normalized, report_path, report = await asyncio.to_thread(
+            validate_and_normalize, Path(task.payload["filePath"]),
+            self.storage_root / "datasets" / str(task.referenceId) / self._execution_directory(task),
         )
-        await self.callback.post(
-            f"/internal/tasks/{task.taskId}/completed", str(uuid.uuid4()),
+        await self._post(
+            task, f"/internal/tasks/{task.taskId}/completed",
             {"resourceType": "DATASET_VERSION", "normalizedFilePath": str(normalized),
              "reportPath": str(report_path), "sampleCount": report.sample_count,
              "validationReport": report.to_dict()},
         )
 
     async def train(self, task: TaskMessage):
+        if not await self._claim(task, "TRAINING_RUN"):
+            return
         config = TrainingConfig.model_validate(task.payload["trainingConfig"])
-        generated = self.storage_root / "logs" / f"run-{task.referenceId}"
-        if task.retries == 0:
-            claim = await self.callback.post(
-                f"/internal/training-runs/{task.referenceId}/claim", str(uuid.uuid4()),
-                {"workerId": self.worker_id},
-            )
-            if not claim.get("data", {}).get("acquired"):
-                logger.info("training run %s was already claimed; skipping duplicate delivery", task.referenceId)
-                return
+        generated = self.storage_root / "logs" / f"run-{task.referenceId}" / self._execution_directory(task)
+        # A process from an expired execution cannot overwrite the replacement's
+        # checkpoints or generated configuration on shared storage.
+        config.output_dir = str(Path(config.output_dir) / self._execution_directory(task))
 
         async def progress(metric: dict):
             step = int(metric.get("step", 0))
-            await self.callback.post(
-                f"/internal/tasks/{task.taskId}/progress", str(uuid.uuid4()),
+            await self._post(
+                task, f"/internal/tasks/{task.taskId}/progress",
                 {"resourceType": "TRAINING_RUN", "currentStep": step,
                  "progress": metric.get("progress"), "totalSteps": metric.get("totalSteps"),
                  "trainLoss": metric.get("trainLoss"), "evalLoss": metric.get("evalLoss"),
@@ -109,19 +167,19 @@ class TaskHandlers:
             return bool(self.cancel_checker and await self.cancel_checker(task.referenceId))
 
         result = await self.trainer.train(config, generated, progress, canceled)
-        await self.callback.post(
-            f"/internal/training-runs/{task.referenceId}/metrics", str(uuid.uuid4()),
+        await self._post(
+            task, f"/internal/training-runs/{task.referenceId}/metrics",
             {"metrics": result.metrics, "attempts": result.attempts,
              "generatedConfigPath": str(result.generated_config_path), "logPath": str(result.log_path)},
         )
         artifact_type = "ADAPTER" if config.finetuning_type in {"LORA", "QLORA"} else "FULL_MODEL"
-        await self.callback.post(
-            f"/internal/training-runs/{task.referenceId}/register-model", str(uuid.uuid4()),
+        await self._post(
+            task, f"/internal/training-runs/{task.referenceId}/register-model",
             {"artifactType": artifact_type, "outputPath": str(result.output_path),
              "generatedConfigPath": str(result.generated_config_path)},
         )
-        await self.callback.post(
-            f"/internal/tasks/{task.taskId}/completed", str(uuid.uuid4()),
+        await self._post(
+            task, f"/internal/tasks/{task.taskId}/completed",
             {"resourceType": "TRAINING_RUN"},
         )
 
@@ -130,25 +188,75 @@ class TaskHandlers:
             return
         backend_type = str(task.payload["backendType"])
         config = dict(task.payload["config"])
-        result = await self.deployments.start(backend_type, config)
-        await self.callback.post(
-            f"/internal/deployments/{task.referenceId}/status", str(uuid.uuid4()), result
-        )
+        config["deploymentId"] = task.referenceId
+        previous = self._deployment_handles.get(task.referenceId)
+        if previous:
+            result = previous[1]
+        else:
+            result = await self.deployments.start(backend_type, config)
+            self._deployment_handles[task.referenceId] = (backend_type, result)
+        self._deployment_tasks[task.referenceId] = task.model_copy(deep=True)
+        # Preserve the ready handle if the response is lost: the backend may
+        # already have committed RUNNING. A local retry reuses this server.
+        try:
+            await self._post(task, f"/internal/deployments/{task.referenceId}/status", result)
+        except asyncio.CancelledError:
+            await self.abandon(task)
+            raise
 
     async def stop_deployment(self, task: TaskMessage):
+        if not await self._claim(task, "DEPLOYMENT"):
+            return
         backend_type = str(task.payload["backendType"])
-        await self.deployments.stop(backend_type, task.payload)
-        await self.callback.post(
-            f"/internal/deployments/{task.referenceId}/status", str(uuid.uuid4()),
+        if task.referenceId in self._deployment_handles:
+            self._deployment_tasks[task.referenceId] = task.model_copy(deep=True)
+        await self.deployments.stop(backend_type, {**task.payload, "deploymentId": task.referenceId})
+        await self._post(
+            task, f"/internal/deployments/{task.referenceId}/status",
             {"status": "STOPPED", "endpointUrl": task.payload.get("endpointUrl"),
              "processId": task.payload.get("processId")},
         )
+        self._deployment_handles.pop(task.referenceId, None)
+        self._deployment_tasks.pop(task.referenceId, None)
+
+    async def close(self) -> None:
+        for reference_id, (backend_type, handle) in list(self._deployment_handles.items()):
+            if backend_type == "EXTERNAL_OPENAI_COMPATIBLE":
+                continue
+            task = self._deployment_tasks[reference_id]
+            if task.taskType == TaskType.STOP_DEPLOYMENT:
+                try:
+                    await self.deployments.stop(backend_type, handle)
+                    await self._post(task, f"/internal/deployments/{reference_id}/status", {
+                        "status": "STOPPED", "processId": handle.get("processId"),
+                        "endpointUrl": handle.get("endpointUrl"), "errorCode": "WorkerStopped",
+                    })
+                except Exception:
+                    logger.exception("unable to finish interrupted deployment stop %s", reference_id)
+                else:
+                    self._deployment_handles.pop(reference_id, None)
+                    self._deployment_tasks.pop(reference_id, None)
+                continue
+            try:
+                await self.deployments.stop(backend_type, handle)
+            except Exception:
+                # Keep the active DB reservation while the process can still
+                # serve its endpoint; DeploymentManager.close will try again.
+                logger.exception("unable to stop deployment %s during shutdown", reference_id)
+                continue
+            try:
+                await self.failed(task, WorkerStopped("deployment worker shut down"))
+            except Exception:
+                logger.exception("unable to report worker shutdown for deployment %s", reference_id)
+            finally:
+                self._deployment_handles.pop(reference_id, None)
+                self._deployment_tasks.pop(reference_id, None)
 
     async def evaluate(self, task: TaskMessage):
         if not await self._claim(task, "EVALUATION"):
             return
         source = Path(task.payload["datasetPath"])
-        rows = [json.loads(line) for line in source.read_text(encoding="utf-8").splitlines() if line.strip()]
+        rows = await asyncio.to_thread(self._read_evaluation_rows, source)
         config = task.payload.get("config", {})
         base_config = dict(task.payload["baseDeployment"])
         candidate_config = dict(task.payload["candidateDeployment"])
@@ -177,25 +285,28 @@ class TaskHandlers:
             if judge:
                 sample["judgeResult"] = await judge.compare(prompt, base_answer, candidate_answer)
             samples.append(sample)
-        output = self.storage_root / "reports" / str(task.referenceId)
-        report = build_report(samples, output, config)
-        await self.callback.post(
-            f"/internal/evaluations/{task.referenceId}/completed", str(uuid.uuid4()),
+        output = self.storage_root / "reports" / str(task.referenceId) / self._execution_directory(task)
+        report = await asyncio.to_thread(build_report, samples, output, config)
+        await self._post(
+            task, f"/internal/evaluations/{task.referenceId}/completed",
             {"summary": report["summary"], "reportPath": str(output / "report.json"),
              "chartPaths": report["charts"], "samples": report["samples"]},
         )
 
     async def cancel_training(self, task: TaskMessage):
-        await self.callback.post(
-            f"/internal/training-runs/{task.referenceId}/cancel-confirm", str(uuid.uuid4()), {}
+        await self._post(
+            task, f"/internal/training-runs/{task.referenceId}/cancel-confirm", {}
         )
 
+    @staticmethod
+    def _read_evaluation_rows(source: Path) -> list[dict]:
+        return [json.loads(line) for line in source.read_text(encoding="utf-8").splitlines() if line.strip()]
+
     async def _claim(self, task: TaskMessage, resource_type: str) -> bool:
-        if task.retries > 0:
-            return True
-        response = await self.callback.post(
-            f"/internal/tasks/{task.taskId}/claim", str(uuid.uuid4()),
-            {"resourceType": resource_type, "workerId": self.worker_id},
+        path = (f"/internal/training-runs/{task.referenceId}/claim" if resource_type == "TRAINING_RUN"
+                else f"/internal/tasks/{task.taskId}/claim")
+        response = await self._post(
+            task, path, {"resourceType": resource_type, "recovery": task.recovery},
         )
         acquired = bool(response.get("data", {}).get("acquired"))
         if not acquired:

@@ -2,13 +2,22 @@ package com.sftmaster.client;
 
 import com.sftmaster.exception.BusinessException;
 import java.util.*;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 
 @Component
 public class InferenceClient {
  private final RestClient client;
- public InferenceClient(RestClient.Builder builder){this.client=builder.build();}
+ public InferenceClient(RestClient.Builder builder,
+   @Value("${sft.inference.connect-timeout-ms:5000}") int connectTimeout,
+   @Value("${sft.inference.read-timeout-ms:60000}") int readTimeout){
+   if(connectTimeout<=0||readTimeout<=0)throw new IllegalArgumentException("inference timeouts must be positive");
+   var requests=new SimpleClientHttpRequestFactory();
+   requests.setConnectTimeout(connectTimeout);requests.setReadTimeout(readTimeout);
+   this.client=builder.clone().requestFactory(requests).build();
+ }
 
  @SuppressWarnings("unchecked")
  public Map<String,Object> chat(Map<String,Object> config,List<Map<String,String>> messages){

@@ -43,32 +43,43 @@ class ProcessBackend(DeploymentBackend):
         self.client = client or OpenAICompatibleClient()
         self.processes: dict[int, subprocess.Popen] = {}
         self.log_streams: dict[int, Any] = {}
+        self._process_owners: dict[int, int | None] = {}
+        self._termination_lock = asyncio.Lock()
+        self._stopped: set[tuple[int, int | None]] = set()
 
     @abstractmethod
     def command(self, config: dict[str, Any]) -> list[str]: ...
 
     async def start(self, config: dict[str, Any]) -> dict:
         log_path = Path(str(config["logPath"]))
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        stream = log_path.open("a", encoding="utf-8")
-        try:
-            process = subprocess.Popen(
-                self.command(config), stdout=stream, stderr=subprocess.STDOUT,
-                start_new_session=True, env=self.environment(config),
-            )
-        except Exception:
-            stream.close()
-            raise
-        self.processes[process.pid] = process
-        self.log_streams[process.pid] = stream
+        owner = config.get("deploymentId")
+        async with self._termination_lock:
+            # wait() can reap a PID in its thread before _terminate resumes.
+            # Registering under the same lock prevents its finally block from
+            # removing a new process which happens to receive the reused PID.
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            stream = log_path.open("a", encoding="utf-8")
+            try:
+                process = subprocess.Popen(
+                    self.command(config), stdout=stream, stderr=subprocess.STDOUT,
+                    start_new_session=True, env=self.environment(config),
+                )
+            except Exception:
+                stream.close()
+                raise
+            self.processes[process.pid] = process
+            self.log_streams[process.pid] = stream
+            self._process_owners[process.pid] = owner
+            self._stopped.discard((process.pid, owner))
         try:
             await self._wait_until_ready(process, config)
-        except Exception:
+        except BaseException:
             await self._terminate(process.pid)
             raise
         return {
             "status": "RUNNING", "endpointUrl": str(config["baseUrl"]).rstrip("/"),
             "processId": process.pid, "logPath": str(log_path),
+            "deploymentId": owner,
         }
 
     def environment(self, config: dict[str, Any]) -> dict[str, str]:
@@ -86,38 +97,73 @@ class ProcessBackend(DeploymentBackend):
             if code is not None:
                 raise RuntimeError(f"deployment process exited with code {code}")
             try:
-                await self.client.models(config)
+                await asyncio.wait_for(self.client.models(config),
+                                       timeout=max(0.001, deadline - time.monotonic()))
+                if process.poll() is not None:
+                    raise RuntimeError("deployment process exited during its health check")
                 return
             except Exception as exc:
                 last_error = exc
-            await asyncio.sleep(interval)
+            await asyncio.sleep(min(max(0, interval), max(0, deadline - time.monotonic())))
         raise TimeoutError(f"deployment health check timed out: {last_error}")
 
     async def stop(self, handle: dict[str, Any]) -> None:
         pid = int(handle.get("processId") or 0)
         if pid <= 0:
             raise ValueError("processId is required to stop a managed deployment")
-        await self._terminate(pid)
+        await self._terminate(pid, handle.get("deploymentId"))
 
-    async def _terminate(self, pid: int) -> None:
-        process = self.processes.get(pid)
-        try:
-            if process:
-                os.killpg(process.pid, signal.SIGTERM)
-                try:
-                    await asyncio.to_thread(process.wait, 15)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    await asyncio.to_thread(process.wait, 5)
-            else:
-                os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        finally:
-            self.processes.pop(pid, None)
-            stream = self.log_streams.pop(pid, None)
-            if stream:
-                stream.close()
+    async def _terminate(self, pid: int, expected_owner: int | None = None) -> None:
+        cleanup = asyncio.create_task(self._terminate_owned(pid, expected_owner))
+        cancellation = None
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError as exc:
+                # Even repeated cancellation must not return a live child as
+                # an idempotently stopped handle. Finish reaping it first.
+                cancellation = exc
+        cleanup.result()
+        if cancellation is not None:
+            raise cancellation
+
+    async def _terminate_owned(self, pid: int, expected_owner: int | None = None) -> None:
+        # Concurrent stop deliveries must not race a wait/close with a second
+        # signal, especially once the operating system can reuse the PID.
+        async with self._termination_lock:
+            process = self.processes.get(pid)
+            owner = self._process_owners.get(pid)
+            if expected_owner is not None and owner != expected_owner:
+                if (pid, expected_owner) in self._stopped:
+                    return
+                raise RuntimeError(f"deployment process {pid} belongs to a different deployment")
+            if process is None:
+                if (pid, expected_owner) in self._stopped:
+                    return
+                raise RuntimeError(f"deployment process {pid} is not owned by this worker")
+            try:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    try:
+                        await asyncio.to_thread(process.wait, 15)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        await asyncio.to_thread(process.wait, 5)
+            except ProcessLookupError:
+                # The process can finish between poll() and killpg(). Reap it.
+                await asyncio.to_thread(process.wait)
+            finally:
+                if process.poll() is not None:
+                    self.processes.pop(pid, None)
+                    self._process_owners.pop(pid, None)
+                    self._stopped.add((pid, owner))
+                    stream = self.log_streams.pop(pid, None)
+                    if stream:
+                        stream.close()
+
+    async def close(self) -> None:
+        for pid in list(self.processes):
+            await self._terminate(pid)
 
 
 class VllmDeploymentBackend(ProcessBackend):
@@ -162,3 +208,8 @@ class DeploymentManager:
 
     async def stop(self, backend_type: str, handle: dict[str, Any]) -> None:
         await self.backend(backend_type).stop(handle)
+
+    async def close(self) -> None:
+        for backend in self.backends.values():
+            if isinstance(backend, ProcessBackend):
+                await backend.close()

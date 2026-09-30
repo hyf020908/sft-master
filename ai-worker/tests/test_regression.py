@@ -7,7 +7,7 @@ import pytest
 from sft_worker.clients.openai import OpenAICompatibleClient
 from sft_worker.evaluation.report import build_report
 from sft_worker.models.task import TaskMessage
-from sft_worker.tasks.consumer import StreamConsumer
+from sft_worker.tasks.consumer import FINISH_SCRIPT, StreamConsumer
 
 
 class Handlers:
@@ -22,6 +22,14 @@ class RedisProtocol:
     def __init__(self): self.acked = []; self.added = []
     async def xack(self, stream, group, message): self.acked.append(message)
     async def xadd(self, stream, fields): self.added.append((stream, fields))
+    async def eval(self, script, count, *values):
+        if script == FINISH_SCRIPT:
+            stream, _, destination = values[:count]
+            _, message, _, _, target, *fields = values[count:]
+            if target:
+                await self.xadd(destination, dict(zip(fields[::2], fields[1::2])))
+            await self.xack(stream, "workers", message)
+        return 1
 
 
 @pytest.mark.asyncio

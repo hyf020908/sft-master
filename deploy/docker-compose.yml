@@ -14,6 +14,8 @@ services:
     healthcheck: {test: ["CMD","mysqladmin","ping","-h","localhost"], interval: 5s, timeout: 3s, retries: 20}
   redis:
     image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "${REDIS_APPEND_FSYNC:-always}"]
+    volumes: ["redis-data:/data"]
     ports: ["6379:6379"]
     healthcheck: {test: ["CMD","redis-cli","ping"], interval: 5s, timeout: 3s, retries: 20}
   backend-java:
@@ -48,3 +50,4 @@ services:
     logging: {options: {max-size: "10m", max-file: "3"}}
 volumes:
   mysql-data:
+  redis-data:

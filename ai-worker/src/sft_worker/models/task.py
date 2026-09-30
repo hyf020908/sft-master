@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import StrEnum
 from pydantic import BaseModel, Field, field_validator
 import json
@@ -18,8 +18,11 @@ class TaskMessage(BaseModel):
     taskType: TaskType
     referenceId: int
     payload: dict = Field(default_factory=dict)
-    createdAt: datetime = Field(default_factory=datetime.utcnow)
+    createdAt: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     retries: int = Field(0, ge=0)
+    # Created by the consumer, never trusted from Redis message fields.
+    executionToken: str | None = Field(None, exclude=True)
+    recovery: bool = Field(False, exclude=True)
 
     @field_validator("payload", mode="before")
     @classmethod

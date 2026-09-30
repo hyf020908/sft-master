@@ -21,6 +21,9 @@ sft:
   internal-token: ${INTERNAL_TOKEN:dev-internal-token}
   storage-root: ${SFT_STORAGE_ROOT:../storage}
   task-stream: ${TASK_STREAM_NAME:sft:task:stream}
+  inference:
+    connect-timeout-ms: ${INFERENCE_CONNECT_TIMEOUT_MS:5000}
+    read-timeout-ms: ${INFERENCE_READ_TIMEOUT_MS:60000}
   outbox:
     poll-interval-ms: ${OUTBOX_POLL_INTERVAL_MS:500}
     batch-size: ${OUTBOX_BATCH_SIZE:50}
