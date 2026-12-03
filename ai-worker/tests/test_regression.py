@@ -1,25 +1,28 @@
 import json
-from pathlib import Path
 
 import httpx
 import pytest
 
 from sft_worker.clients.openai import OpenAICompatibleClient
 from sft_worker.evaluation.report import build_report
-from sft_worker.models.task import TaskMessage
 from sft_worker.tasks.consumer import FINISH_SCRIPT, StreamConsumer
 
 
 class Handlers:
-    def __init__(self): self.calls = 0; self.failures = []
+    def __init__(self):
+        self.calls = 0
+        self.failures = []
     async def handle(self, task):
         self.calls += 1
-        if self.calls == 1: raise RuntimeError("temporary")
+        if self.calls == 1:
+            raise RuntimeError("temporary")
     async def failed(self, task, error): self.failures.append(str(error))
 
 
 class RedisProtocol:
-    def __init__(self): self.acked = []; self.added = []
+    def __init__(self):
+        self.acked = []
+        self.added = []
     async def xack(self, stream, group, message): self.acked.append(message)
     async def xadd(self, stream, fields): self.added.append((stream, fields))
     async def eval(self, script, count, *values):

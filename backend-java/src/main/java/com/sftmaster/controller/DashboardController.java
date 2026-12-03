@@ -17,9 +17,14 @@ public class DashboardController {
   s.put("deployments",count("model_deployments"));
   s.put("conversations",count("conversations"));
   s.put("evaluations",count("evaluation_runs"));
-  s.put("activeTrainings",db.queryForObject("select count(*) from training_runs where status in ('QUEUED','PREPARING','RUNNING','EVALUATING','REGISTERING')",Long.class));
-  s.put("activeDeployments",db.queryForObject("select count(*) from model_deployments where status='RUNNING'",Long.class));
+  s.put("activeTrainings",count("training_runs","status in ('QUEUED','PREPARING','RUNNING','EVALUATING','REGISTERING')"));
+  s.put("activeDeployments",count("model_deployments","status='RUNNING'"));
   return ApiResponse.ok(s);
  }
- private long count(String table){Long c=db.queryForObject("select count(*) from "+table,Long.class);return c==null?0:c;}
+ private long count(String table){return count(table,"1=1");}
+ private long count(String table,String predicate){
+   Long owner=com.sftmaster.config.WorkspaceFilter.owner();
+   String sql="select count(*) from "+table+" where "+predicate;
+   return owner==null?db.queryForObject(sql,Long.class):db.queryForObject(sql+" and "+com.sftmaster.service.PlatformService.ownerColumn(table)+"=?",Long.class,owner);
+ }
 }

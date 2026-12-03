@@ -1,4 +1,5 @@
-import asyncio, logging
+import asyncio
+import logging
 import uuid
 import httpx
 import redis.asyncio as redis
@@ -29,6 +30,7 @@ async def worker():
         LlamaFactoryTrainer(settings.llamafactory_cli), deployments, inference,
         consumer_name, canceled,
     )
+    app.state.pool = handlers.pool
     consumer = StreamConsumer(client, settings.task_stream_name, settings.task_consumer_group,
                               consumer_name, handlers, settings.task_max_retries,
                               settings.task_claim_idle_ms)
@@ -81,4 +83,5 @@ def main():
     asyncio.run(serve())
 
 
-if __name__ == "__main__": main()
+if __name__ == "__main__":
+    main()

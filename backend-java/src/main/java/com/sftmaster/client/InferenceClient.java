@@ -37,6 +37,7 @@ public class InferenceClient {
      }
      Map<String,Object> body=new LinkedHashMap<>();body.put("model",model);body.put("messages",messages);
      body.put("temperature",config.getOrDefault("temperature",0));
+     if(config.containsKey("maxTokens"))body.put("max_tokens",config.get("maxTokens"));
      return request.body(body).retrieve().body(Map.class);
    }catch(Exception e){throw new BusinessException("INFERENCE_REQUEST_FAILED",e.getMessage());}
  }

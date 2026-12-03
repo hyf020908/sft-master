@@ -11,7 +11,7 @@ from sft_worker import main
 async def test_worker_reads_owner_inbox_and_closes_all_resources(monkeypatch):
     redis_client = SimpleNamespace(aclose=AsyncMock(), get=AsyncMock())
     deployments = SimpleNamespace(close=AsyncMock())
-    handlers = SimpleNamespace(close=AsyncMock())
+    handlers = SimpleNamespace(close=AsyncMock(), pool=None)
     monkeypatch.setattr(main.redis, "Redis", lambda **kwargs: redis_client)
     monkeypatch.setattr(main, "DeploymentManager", lambda inference: deployments)
     monkeypatch.setattr(main, "TaskHandlers", lambda *args: handlers)

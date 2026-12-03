@@ -1,6 +1,11 @@
-.PHONY: install test test-java test-python regression-test integration-test up down logs smoke clean clean-all
+.PHONY: lint install test test-java test-python regression-test integration-test up down logs smoke clean clean-all
+PYTHON ?= python3
+lint:
+	ruff check --no-cache ai-worker
+	node --check backend-java/src/main/resources/static/js/app.js
+	@for script in scripts/*.sh; do bash -n "$$script" || exit 1; done
 install:
-	python3 -m venv .venv
+	$(PYTHON) -m venv .venv
 	.venv/bin/pip install -e 'ai-worker[test]'
 test: test-java test-python
 test-java:

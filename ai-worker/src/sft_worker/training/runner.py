@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from enum import StrEnum
+import hashlib
+import importlib.metadata
 import json
 from pathlib import Path
 import re
@@ -11,6 +13,7 @@ import signal
 import time
 from typing import Awaitable, Callable
 
+from .resources import assigned_devices
 from .config import LlamaFactoryConfigBuilder, TrainingConfig
 
 
@@ -94,6 +97,14 @@ class LlamaFactoryTrainer:
         canceled: CancelChecker | None = None,
     ) -> TrainingResult:
         current = config.model_copy(deep=True)
+        def digest():
+            with Path(config.dataset).open("rb") as file:
+                return hashlib.file_digest(file, "sha256").hexdigest()
+        provenance = {"datasetSha256": await asyncio.to_thread(digest)}
+        try:
+            provenance["llamafactoryVersion"] = importlib.metadata.version("llamafactory")
+        except importlib.metadata.PackageNotFoundError:
+            provenance["llamafactoryVersion"] = None
         attempts: list[dict] = []
         all_metrics: list[dict] = []
         log_path = generated_dir / "trainer.log"
@@ -104,12 +115,12 @@ class LlamaFactoryTrainer:
             outcome = await self._run_once(yaml_path, log_path, progress, canceled)
             all_metrics.extend(outcome[1])
             if outcome[0] == 0:
-                attempts.append({"attempt": attempt, "config": current.model_dump(mode="json"),
+                attempts.append({"attempt": attempt, "config": {**current.model_dump(mode="json"), **provenance},
                                  "error": None, "startedAt": started, "finishedAt": time.time()})
                 metrics = await asyncio.to_thread(self._trainer_state_metrics, Path(current.output_dir)) or all_metrics
                 return TrainingResult(Path(current.output_dir), log_path, yaml_path, metrics, attempts)
             category, tail = outcome[2], outcome[3]
-            attempts.append({"attempt": attempt, "config": current.model_dump(mode="json"),
+            attempts.append({"attempt": attempt, "config": {**current.model_dump(mode="json"), **provenance},
                              "error": category.value, "startedAt": started, "finishedAt": time.time()})
             if category != ErrorCategory.CUDA_OOM or attempt > config.max_retries:
                 raise RuntimeError(f"LLaMA-Factory failed ({category.value}): {tail[-2000:]}")
@@ -123,10 +134,13 @@ class LlamaFactoryTrainer:
         progress: ProgressCallback | None, canceled: CancelChecker | None,
     ) -> tuple[int, list[dict], ErrorCategory, str]:
         log_path.parent.mkdir(parents=True, exist_ok=True)
+        environment = os.environ.copy()
+        if assigned_devices.get():
+            environment["CUDA_VISIBLE_DEVICES"] = assigned_devices.get()
         spawning = asyncio.create_task(asyncio.create_subprocess_exec(
             self.executable, "train", str(config_path.resolve()),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True,
+            start_new_session=True, env=environment,
         ))
         try:
             process = await asyncio.shield(spawning)

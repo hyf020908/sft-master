@@ -67,3 +67,18 @@ CREATE TABLE task_outbox (
 CREATE TABLE callback_events (
  event_id VARCHAR(128) COLLATE utf8mb4_bin PRIMARY KEY,resource_type VARCHAR(32) NOT NULL,resource_id BIGINT NOT NULL,event_type VARCHAR(32) NOT NULL,
  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,INDEX idx_callback_resource(resource_type,resource_id));
+CREATE TABLE IF NOT EXISTS deployment_health (
+ deployment_id BIGINT PRIMARY KEY,
+ checked_at TIMESTAMP NOT NULL,
+ last_success_at TIMESTAMP NULL,
+ consecutive_failures INT NOT NULL,
+ FOREIGN KEY(deployment_id) REFERENCES model_deployments(id)
+);
+CREATE TABLE IF NOT EXISTS regression_cases (
+ user_id BIGINT NOT NULL,
+ sample_key CHAR(64) NOT NULL,
+ sample_id BIGINT NOT NULL,
+ PRIMARY KEY(user_id,sample_key),
+ FOREIGN KEY(user_id) REFERENCES users(id),
+ FOREIGN KEY(sample_id) REFERENCES evaluation_samples(id)
+);

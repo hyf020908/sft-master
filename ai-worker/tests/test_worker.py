@@ -37,7 +37,8 @@ def test_alpaca_sharegpt_and_invalid(tmp_path):
     source.write_text(json.dumps([{"conversations": [{"from": "human", "value": "Q"}, {"from": "gpt", "value": "A"}]}]))
     out, _, _ = validate_and_normalize(source, tmp_path / "share")
     assert json.loads(out.read_text()) == {"input": "", "instruction": "Q", "output": "A"}
-    bad = tmp_path / "bad.json"; bad.write_text("{")
+    bad = tmp_path / "bad.json"
+    bad.write_text("{")
     with pytest.raises(DatasetValidationError):
         validate_and_normalize(bad, tmp_path / "badout")
 

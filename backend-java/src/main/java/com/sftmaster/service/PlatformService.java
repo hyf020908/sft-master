@@ -32,32 +32,45 @@ public class PlatformService {
    return Objects.requireNonNull(key.getKey()).longValue();
  }
  private String js(Object value){try{return json.writeValueAsString(value);}catch(JsonProcessingException e){throw new BusinessException("JSON_ERROR",e.getMessage());}}
+ public static String ownerColumn(String table){
+   return switch(table){
+     case "users" -> "id";
+     case "dataset_versions" -> "(select d.user_id from datasets d where d.id=dataset_versions.dataset_id)";
+     case "model_deployments" -> "(select m.user_id from model_artifacts m where m.id=model_deployments.model_artifact_id)";
+     case "training_runs" -> "(select e.user_id from experiments e where e.id=training_runs.experiment_id)";
+     case "evaluation_samples" -> "(select e.user_id from evaluation_runs e where e.id=evaluation_samples.evaluation_run_id)";
+     default -> "user_id";
+   };
+ }
  private Map<String,Object> one(String table,long id){
-   var rows=db.queryForList("select * from "+table+" where id=?",id);
+   Long owner=com.sftmaster.config.WorkspaceFilter.owner();
+   var rows=owner==null?db.queryForList("select * from "+table+" where id=?",id):db.queryForList("select * from "+table+" where id=? and "+ownerColumn(table)+"=?",id,owner);
    if(rows.isEmpty())throw new BusinessException("NOT_FOUND",table+" record not found");
    return rows.get(0);
  }
  private Map<String,Object> locked(String table,long id){
+   if(com.sftmaster.config.WorkspaceFilter.owner()!=null)one(table,id);
    var rows=db.queryForList("select * from "+table+" where id=? for update",id);
    if(rows.isEmpty())throw new BusinessException("NOT_FOUND",table+" record not found");
    return rows.get(0);
  }
  public void requireUser(long userId){one("users",userId);}
  public Map<String,Object> createUser(UserCreate r){
+   if(com.sftmaster.config.WorkspaceFilter.owner()!=null)throw new BusinessException("FORBIDDEN","workspace accounts must be provisioned by an administrator");
    long id=insert("insert into users(username,display_name,email,status) values(?,?,?,'ACTIVE')",r.username(),r.displayName(),r.email());return one("users",id);
  }
- public List<Map<String,Object>> list(String table){return db.queryForList("select * from "+table+" order by id desc");}
+ public List<Map<String,Object>> list(String table){Long owner=com.sftmaster.config.WorkspaceFilter.owner();if(owner!=null)return db.queryForList("select * from "+table+" where "+ownerColumn(table)+"=? order by id desc",owner);return db.queryForList("select * from "+table+" order by id desc");}
  public Map<String,Object> get(String table,long id){return one(table,id);}
  public Map<String,Object> createDataset(long uid,DatasetCreate r){
    requireUser(uid);long id=insert("insert into datasets(user_id,name,description,current_version,status) values(?,?,?,0,'CREATED')",uid,r.name(),r.description());return one("datasets",id);
  }
  @Transactional public Map<String,Object> uploadVersion(long uid,long datasetId,MultipartFile file,String format){
-   requireUser(uid);if(!Set.of("ALPACA_JSONL","SHAREGPT_JSON").contains(format))throw new BusinessException("UNSUPPORTED_DATASET_FORMAT","dataFormat must be ALPACA_JSONL or SHAREGPT_JSON");var ds=locked("datasets",datasetId);if(((Number)ds.get("user_id")).longValue()!=uid)throw new BusinessException("FORBIDDEN","dataset belongs to another user");
+   requireUser(uid);if(!Set.of("ALPACA_JSONL","SHAREGPT_JSON","ALPACA_SPLIT","SHAREGPT_SPLIT","PREFERENCE_JSONL").contains(format))throw new BusinessException("UNSUPPORTED_DATASET_FORMAT","unknown upload format");var ds=locked("datasets",datasetId);if(((Number)ds.get("user_id")).longValue()!=uid)throw new BusinessException("FORBIDDEN","dataset belongs to another user");
    int version=((Number)ds.get("current_version")).intValue()+1;
    try{
     Path dir=storage.resolve("datasets").resolve(String.valueOf(datasetId)).resolve("v"+version);Files.createDirectories(dir);
     String safe=Path.of(Optional.ofNullable(file.getOriginalFilename()).orElse("upload.json")).getFileName().toString();
-    Path target=Files.createTempFile(dir,"upload-","ALPACA_JSONL".equals(format)?".jsonl":".json");
+    Path target=Files.createTempFile(dir,"upload-",format.startsWith("SHAREGPT")?".json":".jsonl");
     if(TransactionSynchronizationManager.isSynchronizationActive())TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization(){
      @Override public void afterCompletion(int status){if(status!=STATUS_COMMITTED)removeUpload(target);}
     });
@@ -65,13 +78,13 @@ public class PlatformService {
     long id=insert("insert into dataset_versions(dataset_id,version_number,original_filename,file_path,data_format,validation_status) values(?,?,?,?,?,'QUEUED')",
       datasetId,version,safe,target.toString(),format);
     db.update("update datasets set current_version=?,status='VALIDATING' where id=?",version,datasetId);
-    outbox.enqueue(id,"VALIDATE_DATASET",id,js(Map.of("filePath",target.toString())));return one("dataset_versions",id);
+    outbox.enqueue(id,"VALIDATE_DATASET",id,js(Map.of("filePath",target.toString(),"split",format.endsWith("_SPLIT"),"preference",format.equals("PREFERENCE_JSONL"))));return one("dataset_versions",id);
    }catch(java.io.IOException e){throw new BusinessException("FILE_SAVE_ERROR",e.getMessage());}
  }
  // Rollback callbacks run after row locks are released. Never remove a shared version directory:
  // a retry may already be writing a different file in that directory.
  private void removeUpload(Path target){try{Files.deleteIfExists(target);}catch(java.io.IOException ignored){}}
- public List<Map<String,Object>> datasetVersions(long id){return db.queryForList("select * from dataset_versions where dataset_id=? order by version_number",id);}
+ public List<Map<String,Object>> datasetVersions(long id){one("datasets",id);return db.queryForList("select * from dataset_versions where dataset_id=? order by version_number",id);}
  public Map<String,Object> createExperiment(long uid,ExperimentCreate r){
    requireUser(uid);validator.validate(r.finetuningType(),r.trainingConfig());var version=one("dataset_versions",r.datasetVersionId());var dataset=one("datasets",((Number)version.get("dataset_id")).longValue());if(((Number)dataset.get("user_id")).longValue()!=uid)throw new BusinessException("FORBIDDEN","dataset version belongs to another user");
    long id=insert("insert into experiments(user_id,name,description,base_model,dataset_version_id,finetuning_type,training_config_json,evaluation_config_json,status) values(?,?,?,?,?,?,?,?, 'CREATED')",
@@ -89,6 +102,8 @@ public class PlatformService {
    var version=locked("dataset_versions",((Number)exp.get("dataset_version_id")).longValue());
    if(!"VALID".equals(version.get("validation_status")))throw new BusinessException("DATASET_NOT_VALID","dataset version must be valid before training");
    config.put("modelNameOrPath",exp.get("base_model"));config.put("dataset",version.get("normalized_file_path"));
+   if(config.get("deviceCount")==null)config.put("deviceCount",1);
+   config.put("stage","PREFERENCE_JSONL".equals(version.get("data_format"))?"dpo":"sft");
    config.put("finetuningType",exp.get("finetuning_type"));
    config.put("outputDir",storage.resolve("models").resolve("run-"+id).toString());
    String payload=js(Map.of("trainingConfig",config));outbox.enqueue(id,"TRAIN",id,payload);return one("training_runs",id);
@@ -108,7 +123,7 @@ public class PlatformService {
    String managedEndpoint="EXTERNAL_OPENAI_COMPATIBLE".equals(r.backendType())?null:managedEndpoint(baseUrl);
    long id;
    try{id=insert("insert into model_deployments(model_artifact_id,deployment_name,backend_type,managed_endpoint,status,config_json) values(?,?,?,?,'QUEUED',?)",modelId,r.deploymentName(),r.backendType(),managedEndpoint,js(config));}
-   catch(DuplicateKeyException e){throw new BusinessException("DUPLICATE_DEPLOYMENT","deployment name or managed endpoint is already active");}
+   catch(DuplicateKeyException e){var conflict=new BusinessException("DUPLICATE_DEPLOYMENT","deployment name or managed endpoint is already active");conflict.initCause(e);throw conflict;}
    Map<String,Object> payload=new LinkedHashMap<>();payload.put("backendType",r.backendType());payload.put("config",config);
    outbox.enqueue(id,"DEPLOY",id,js(payload));return one("model_deployments",id);
  }
@@ -123,6 +138,12 @@ public class PlatformService {
    int port=uri.getPort();if(port<0)port="https".equalsIgnoreCase(uri.getScheme())?443:80;
    // Paths and scheme aliases cannot make two processes own the same TCP endpoint.
    return host+":"+port;
+ }
+ @Transactional public Map<String,Object> restart(long id){
+   var previous=locked("model_deployments",id);
+   if(!"STOPPED".equals(previous.get("status")))throw new BusinessException("INVALID_STATE","stop the deployment before restarting");
+   return deploy(((Number)previous.get("model_artifact_id")).longValue(), new DeploymentCreate(
+     previous.get("deployment_name").toString(), previous.get("backend_type").toString(),jsonMap(previous.get("config_json"))));
  }
  @Transactional public Map<String,Object> stop(long id){
    var deployment=locked("model_deployments",id);
@@ -159,10 +180,13 @@ public class PlatformService {
    if(!"VALID".equals(version.get("validation_status"))||version.get("normalized_file_path")==null||String.valueOf(version.get("normalized_file_path")).isBlank())throw new BusinessException("DATASET_NOT_VALID","dataset version must be valid before evaluation");
    long id=insert("insert into evaluation_runs(user_id,name,base_deployment_id,candidate_deployment_id,dataset_version_id,status,config_json) values(?,?,?,?,?,'QUEUED',?)",
     uid,r.name(),r.baseDeploymentId(),r.candidateDeploymentId(),r.datasetVersionId(),js(r.config()));
-   Map<String,Object> payload=new LinkedHashMap<>();payload.put("config",r.config());payload.put("datasetPath",version.get("normalized_file_path"));payload.put("baseDeployment",inferenceConfig(base));payload.put("candidateDeployment",inferenceConfig(candidate));outbox.enqueue(id,"EVALUATE",id,js(payload));return one("evaluation_runs",id);
+   Map<String,Object> payload=new LinkedHashMap<>();payload.put("config",r.config());Path evaluationPath=Path.of(String.valueOf(version.get("normalized_file_path")));
+   if("PREFERENCE_JSONL".equals(version.get("data_format")))throw new BusinessException("INVALID_DATASET","evaluation needs reference answers");
+   if(String.valueOf(version.get("data_format")).endsWith("_SPLIT"))evaluationPath=evaluationPath.resolveSibling("test.jsonl");
+   payload.put("datasetPath",evaluationPath.toString());payload.put("baseDeployment",inferenceConfig(base));payload.put("candidateDeployment",inferenceConfig(candidate));outbox.enqueue(id,"EVALUATE",id,js(payload));return one("evaluation_runs",id);
  }
  private Map<String,Object> inferenceConfig(Map<String,Object> deployment){Map<String,Object> value=new LinkedHashMap<>(jsonMap(deployment.get("config_json")));value.put("baseUrl",deployment.get("endpoint_url"));return value;}
- public List<Map<String,Object>> samples(long id){return db.queryForList("select * from evaluation_samples where evaluation_run_id=? order by sample_index",id);}
+ public List<Map<String,Object>> samples(long id){one("evaluation_runs",id);return db.queryForList("select * from evaluation_samples where evaluation_run_id=? order by sample_index",id);}
  public Map<String,Object> review(long evaluationId,long sampleId,HumanReview r){
    var sample=one("evaluation_samples",sampleId);if(((Number)sample.get("evaluation_run_id")).longValue()!=evaluationId)throw new BusinessException("NOT_FOUND","sample not in evaluation");
    db.update("update evaluation_samples set human_preference=?,human_score=?,human_comment=? where id=?",r.preference(),r.score(),r.comment(),sampleId);return one("evaluation_samples",sampleId);

@@ -1,8 +1,28 @@
 # SFT Master
 
-SFT Master 是一个多用户大模型数据集、SFT 微调、部署、对话与评测平台。Java 17 是业务控制面和核心业务表的唯一写入者；Python Worker 是 AI 执行面，负责数据规范化、生成 LLaMA-Factory 配置、训练子进程、模型服务进程和真实推理评测。项目不内置虚拟训练或虚拟推理路径，模型、端点、命令、密钥和硬件参数均由使用者配置。
+SFT Master 用于比较同一基座模型在不同微调条件下的表现。一个实验固定数据版本和训练配置，每次执行生成一个独立的 **Run**。训练完成后，可以将模型部署为 OpenAI 兼容端点，再用同一组问题逐题比较基线和候选模型。
 
-提供 **Web 控制台**（`http://localhost:8080`）和 **REST API**（Swagger：`http://localhost:8080/swagger-ui.html`）两种交互方式。
+**第一次使用**可以从[环境准备](#环境准备)开始，打开本机 Web 控制台 `http://localhost:8080`，按下文的八步操作流程完成一次实验。API 用户可以从[请求示例](docs/api-examples.md)或 `http://localhost:8080/swagger-ui.html` 开始。升级旧实例请先阅读[数据库升级](#已有数据库升级)。
+
+## 选择数据与评测流程
+
+| 你的目标 | 在控制台中的操作 | 结果如何解释 |
+|---|---|---|
+| 训练多轮对话 | 上传 ShareGPT JSON，打开版本预览，对照原文、系统指令、历史问答与最后一轮目标 | Worker 将历史写入训练器的 `history` 列。评测保留同一上下文，比较最后一轮回答。预览显示规范化文本，实际 token 序列还取决于模板和截断长度。 |
+| 留出验证集和测试集 | 上传时选择「固定切分」，训练和评测均选择这个版本 | 以首轮用户文本分组，对组键用固定种子 42 计算 SHA-256 并排序。验证与测试各取组数的十分之一（向下取整，各至少一组），其余用于训练。至少需要三组。比例按组计算，样本比例可能不同。 |
+| 比较两次训练 | 在训练任务中点击「对比」，输入另一 Run ID；在实验页再次点击「开始训练」可复用配置 | 对照数据版本、超参数、实际尝试配置、数据摘要及关联评测。实验可指定基座提交哈希；未指定 revision 或训练器版本未知时，复现条件仍不完整。 |
+| 分析模型退步 | 在评测样本中比较同数据版本的两次评测，标注人工偏好，将需要持续跟踪的样本留作回归 | 报告按 `tag` 汇总双方 Exact Match 的改善、持平与退步。跨次比较按完整输入消息摘要对齐；变更系统提示可能减少匹配数。 |
+| 用偏好数据训练 | 下载已标注的偏好对，以 `PREFERENCE_JSONL` 上传并创建实验 | 数据类型选择 LLaMA-Factory 的 DPO 阶段。只有明确偏好、且两答案不同的样本才能导出。已留作回归的输入与固定切分的测试分区从偏好导出中排除。 |
+
+普通 `ALPACA_JSONL` 与 `SHAREGPT_JSON` 使用整个上传版本。使用这些格式时，可上传独立测试集并在评测时选择它。固定切分只识别相同首轮文本；若多个改写来自同一文档、用户或病例，应先按来源分组。冻结数据版本后再比较模型，并报告样本量与任务分布。字符级 ROUGE-L 衡量最长公共子序列重叠，Exact Match 衡量去除首尾空白后的严格相等。开放问答还需要人工判断或记录评分准则的 Judge；单次分数差不能单独支持统计显著性结论。
+
+## 多用户与运行配置
+
+| 功能 | 启用方式 | 查看结果 |
+|---|---|---|
+| 个人工作空间 | 先配置用户，再为 Java 设置 `SFT_WORKSPACE_CREDENTIALS`，值为用户 ID 到独立密码的 JSON 对象，通过 HTTPS 使用 HTTP Basic 登录。空对象启用演示模式。 | 身份由服务器验证。资源列表、详情和操作按所有者过滤。具有托管部署权限的操作者仍需受信任，因为 Worker 会启动配置指定的进程。 |
+| GPU 占用与等待 | 在 Worker 设置 `SFT_GPU_DEVICES=0,1`，同一宿主机上的参与进程使用相同的 `SFT_GPU_LOCK_DIR` 和物理卡编号。训练请求可填 `deviceCount`，vLLM 使用 `tensorParallelSize`。 | Worker 的 `GET /resources` 返回本进程配置的设备、已分配任务与等待任务。托管部署持卡到停止，外部端点不占用本机卡。不同宿主机独立分配。 |
+| 部署健康 | 为 Java 设置 `SFT_HEALTH_PROBES=true`，按需设置 `SFT_HEALTH_INTERVAL_MS`（默认 60000）。探测从 Java 发出，会消耗实际推理资源。 | 部署页「健康」显示最近检查、最近成功时间与连续失败次数。端点恢复响应后失败计数清零。已确认停止的部署可按原配置恢复为新部署；失联宿主机上的遗留进程仍需运维确认。 |
 
 ## 架构与工程边界
 
@@ -68,7 +88,7 @@ Redis Stream 用于解耦小时级任务与 HTTP 生命周期，并提供竞争�
 ```bash
 cp .env.example .env
 # 修改数据库密码、INTERNAL_TOKEN、Worker 名称及外部服务密钥
-make install
+make install PYTHON=python3.11
 mysql -u root -p < deploy/mysql/init.sql
 redis-server
 set -a; source .env; set +a
@@ -113,7 +133,7 @@ Compose 的 Redis 使用独立持久卷和 AOF，默认 `REDIS_APPEND_FSYNC=alwa
 }
 ```
 
-评测任务会逐样本请求基线和候选部署，记录真实响应及延迟，计算 Exact Match、JSON Validity、Keyword Coverage、Length Ratio、ROUGE-L 和结构化字段指标。若 `config.judge` 提供 OpenAI-Compatible 的 `baseUrl`、`modelName` 与密钥配置，还会随机化 A/B 顺序并调用真实 Judge，保存原始 JSON、评分、理由和映射后的胜者；不配置 Judge 时只执行自动指标。
+评测任务会逐样本请求基线和候选部署，记录真实响应及延迟，计算 Exact Match、JSON Validity、Keyword Coverage、Length Ratio、ROUGE-L 和结构化字段指标。若 `config.judge` 提供 OpenAI-Compatible 的 `baseUrl`、`modelName` 与密钥配置，还会按输入摘要确定 A/B 展示顺序并调用真实 Judge，保存原始 JSON、评分、理由和映射后的胜者；不配置 Judge 时只执行自动指标。
 
 ## Web UI 使用指南
 
@@ -125,7 +145,7 @@ Compose 的 Redis 使用独立持久卷和 AOF，默认 `REDIS_APPEND_FSYNC=alwa
 |---|---|
 | 仪表盘 | 平台资源总览卡片（用户数、数据集、实验、训练、模型、部署、对话、评测），快捷导航按钮 |
 | 用户管理 | 创建用户、查看用户列表（用户名 / 显示名称 / 邮箱 / 状态 / 创建时间） |
-| 数据集 | 创建数据集、查看版本历史、上传数据文件（ALPACA_JSONL / SHAREGPT_JSON） |
+| 数据集 | 上传并预览单轮、多轮或偏好数据，可按版本固定切分 |
 | 实验管理 | 创建实验配置（基座模型 / 微调方式 / LoRA 参数 / 分布式策略等超参数）、一键「开始训练」 |
 | 训练任务 | 查看所有训练 Run、实时进度条、状态标签、任务详情（loss / epoch / GPU 内存）、取消训练 |
 | 模型 & 部署 | 查看模型产物列表、创建部署（外部 OpenAI 兼容 / vLLM / LLaMA-Factory）、停止部署 |
@@ -156,7 +176,7 @@ Compose 的 Redis 使用独立持久卷和 AOF，默认 `REDIS_APPEND_FSYNC=alwa
 
 创建完成后，在表格的操作列点击「**上传**」按钮，弹出上传对话框：
 
-1. **数据格式**：下拉选择 `ALPACA_JSONL`（Alpaca 格式）或 `SHAREGPT_JSON`（ShareGPT 格式）
+1. **数据格式**：此示例选择 `ALPACA_JSONL`。多轮对话、固定切分和 DPO 训练的数据格式见[数据与评测流程](#选择数据与评测流程)。
 2. **选择文件**：从本地选取 `.jsonl` 或 `.json` 文件（示例文件见 `samples/datasets/`）
 3. 点击「上传」
 
@@ -271,7 +291,7 @@ Compose 的 Redis 使用独立持久卷和 AOF，默认 `REDIS_APPEND_FSYNC=alwa
 
 ### 用户身份说明
 
-Web UI 使用简化认证——页面右上角的「当前用户 ID」输入框直接作为 `X-User-Id` 请求头发送给后端。在多用户场景中，切换用户 ID 即可管理不同用户的数据集、实验和对话。
+默认演示模式使用简化认证——页面右上角的「当前用户 ID」输入框直接作为 `X-User-Id` 请求头发送给后端。在多用户场景中，切换用户 ID 即可管理不同用户的数据集、实验和对话。
 
 > ⚠️ **生产注意**：当前 `X-User-Id` 仅用于演示和开发。生产环境应替换为 OIDC/OAuth2 等正式认证方案，并配合 TLS、审计日志和限流措施。
 
@@ -305,9 +325,10 @@ curl -s -X POST -H 'X-User-Id: 1' -H 'Idempotency-Key: experiment-1-run-1' \
 ## 测试与清理
 
 ```bash
+make lint                 # 需要 Ruff 和 Node.js，检查 Python、JS 和 Shell 语法
 make test                 # Java/Python 单元、数据库并发及故障回归测试
 make regression-test     # 单元测试与关键工作流回归测试
-make integration-test    # MySQL 8 并发回归，需要可运行的 Docker
+make integration-test    # MySQL 并发回归；本机模式见下文
 make smoke               # 真实全链路，需要模型、训练和推理端点配置
 make clean               # 删除编译、字节码、pytest 与打包缓存
 make clean-all           # 额外清空 storage 运行产物，保留 .gitkeep
@@ -316,6 +337,8 @@ make clean-all           # 额外清空 storage 运行产物，保留 .gitkeep
 单元与回归测试使用进程级临时目录和本地协议替身隔离外部服务，不下载模型、不访问公网，也不会改变生产执行路径。`scripts/e2e-smoke.sh` 要求设置 `MODEL_ENDPOINT`、`MODEL_NAME`，并确保 `BASE_MODEL` 可被训练节点访问。
 
 新增并发与故障测试覆盖训练幂等和编号分配、同名部署冲突、重复取消/停止、会话历史顺序、上传回滚、评测事务、回调重放与执行令牌隔离、Outbox 租约过期、消费重投与所有权丢失、子进程取消清理和多线程图表一致性。Java 默认使用 H2 的真实事务与多线程验证；MySQL 集成测试使用原始 DDL 和默认隔离级别，验证 MySQL 的锁定读取行为。
+
+无容器验证时，先创建独占的临时 MySQL 实例与空库，设置 `SFT_TEST_MYSQL_URL=jdbc:mysql://127.0.0.1:<端口>/sft_test_<名称>` 和对应的 `SFT_TEST_MYSQL_USER`、`SFT_TEST_MYSQL_PASSWORD`，再执行 `make integration-test`。测试会反复删除该专用库中的表。
 
 真实 Redis 协议测试可指定本地 Redis 7 可执行文件，测试会启动并关闭独立临时实例，不连接业务 Redis：
 
@@ -332,9 +355,11 @@ Java 的真实 Redis 测试需显式设置 `SFT_TEST_REDIS_SERVER`；Python 还�
 ```bash
 mysql -u <user> -p <database> < deploy/mysql/migrations/001_concurrency.sql
 mysql -u <user> -p <database> < deploy/mysql/migrations/002_managed_endpoint.sql
+mysql -u <user> -p <database> < deploy/mysql/migrations/003_deployment_health.sql
+mysql -u <user> -p <database> < deploy/mysql/migrations/004_regression_cases.sql
 ```
 
-按 `001 → 002` 顺序升级：第一步新增任务执行令牌、数据集/部署/评测的 Worker 身份、回调事件表和活动部署名唯一约束；第二步回填托管端点并增加活动端点唯一约束。执行前还需处理第二步预检返回的重复端点和无效配置。脚本各执行一次；数据库、Java 和 Worker 必须同步升级，不能混用旧回调协议。升级前应完成或终止在途任务，并回收托管部署进程，避免旧 Worker 身份和 Pending 消息遗留。
+按 `001 → 002 → 003 → 004` 顺序升级：第一步新增任务执行令牌、数据集/部署/评测的 Worker 身份、回调事件表和活动部署名唯一约束；第二步回填托管端点并增加活动端点唯一约束。执行前还需处理第二步预检返回的重复端点和无效配置。脚本各执行一次；数据库、Java 和 Worker 必须同步升级，不能混用旧回调协议。升级前应完成或终止在途任务，并回收托管部署进程，避免旧 Worker 身份和 Pending 消息遗留。
 
 ## 生产注意事项
 

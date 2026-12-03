@@ -13,6 +13,9 @@ class TrainingConfig(BaseModel):
     dataset: str
     output_dir: str
     finetuning_type: Literal["LORA", "QLORA", "FULL"] = "LORA"
+    model_revision: str | None = None
+    device_count: int = Field(1, ge=1)
+    stage: Literal["sft", "dpo"] = "sft"
     template: str = "default"
     cutoff_len: int = Field(1024, gt=0, le=32768)
     learning_rate: float = Field(2e-4, gt=0, le=1)
@@ -46,12 +49,16 @@ class LlamaFactoryConfigBuilder:
         if not dataset_path.is_file():
             raise ValueError(f"normalized dataset does not exist: {dataset_path}")
         dataset_name = "sft_master_dataset"
-        (directory / "dataset_info.json").write_text(json.dumps({dataset_name: {
-            "file_name": str(dataset_path),
-            "columns": {"prompt": "instruction", "query": "input", "response": "output"},
-        }}, indent=2), encoding="utf-8")
+        columns = {"prompt": "instruction", "query": "input", "response": "output", "history": "history", "system": "system"}
+        if config.stage == "dpo":
+            columns = {"prompt": "instruction", "chosen": "chosen", "rejected": "rejected", "history": "history", "system": "system"}
+        with dataset_path.open(encoding="utf-8") as source:
+            first = json.loads(next((line for line in source if line.strip()), "{}"))
+        columns = {name: field for name, field in columns.items() if field in first}
+        entry = {"file_name": str(dataset_path), "columns": columns, "ranking": config.stage == "dpo"}
+        datasets = {dataset_name: entry}
         data = {
-            "model_name_or_path": config.model_name_or_path, "stage": "sft", "do_train": True,
+            "model_name_or_path": config.model_name_or_path, "stage": config.stage, "do_train": True,
             "finetuning_type": "lora" if config.finetuning_type in {"LORA", "QLORA"} else "full",
             "dataset": dataset_name, "dataset_dir": str(directory.resolve()),
             "template": config.template, "cutoff_len": config.cutoff_len,
@@ -63,6 +70,12 @@ class LlamaFactoryConfigBuilder:
             "overwrite_output_dir": True, "bf16": config.bf16,
             "gradient_checkpointing": config.gradient_checkpointing,
         }
+        if config.model_revision:
+            data["model_revision"] = config.model_revision
+        if dataset_path.name == "train.jsonl" and dataset_path.with_name("validation.jsonl").is_file():
+            datasets["validation"] = {**entry, "file_name": str(dataset_path.with_name("validation.jsonl"))}
+            data.update(eval_dataset="validation", eval_strategy="steps")
+        (directory / "dataset_info.json").write_text(json.dumps(datasets, indent=2), encoding="utf-8")
         if config.finetuning_type in {"LORA", "QLORA"}:
             data.update(lora_rank=config.lora_rank, lora_alpha=config.lora_alpha,
                         lora_dropout=config.lora_dropout, lora_target=config.lora_target)

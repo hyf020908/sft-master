@@ -65,4 +65,9 @@ SAMPLE_ID=$(printf '%s' "$SAMPLES"|python3 -c 'import json,sys; x=json.load(sys.
 curl -fsS "$API/api/evaluations/$EVAL_ID/report" >/dev/null
 curl -fsS -H 'Content-Type: application/json' -d '{"preference":"CANDIDATE","score":5,"comment":"smoke"}' "$API/api/evaluations/$EVAL_ID/samples/$SAMPLE_ID/human-review" >/dev/null
 curl -fsS "$API/api/evaluations/$EVAL_ID" >/dev/null
+curl -fsS "$API/api/dataset-versions/$VERSION_ID/preview" | python3 -c 'import json,sys; rows=json.load(sys.stdin)["data"]; assert rows and rows[0]["normalized"]["instruction"]'
+curl -fsS "$API/api/training-runs/$RUN_ID/compare/$RUN_ID" | python3 -c 'import json,sys; runs=json.load(sys.stdin)["data"]; assert len(runs)==2 and "datasetSha256" in json.loads(runs[0]["attempts"][0]["config_json"])'
+curl -fsS "$API/api/evaluations/$EVAL_ID/compare/$EVAL_ID" | python3 -c 'import json,sys; rows=json.load(sys.stdin)["data"]; assert rows and all(x["previous"]==x["current"] for x in rows)'
+curl -fsS -X POST "$API/api/evaluations/$EVAL_ID/samples/$SAMPLE_ID/regression" >/dev/null
+curl -fsS "$API/api/evaluations/$EVAL_ID/export/regression" | python3 -c 'import json,sys; assert json.loads(next(sys.stdin))["messages"]'
 echo "Full smoke flow succeeded: run=$RUN_ID model=$MODEL_ID conversation=$CONVERSATION_ID evaluation=$EVAL_ID"

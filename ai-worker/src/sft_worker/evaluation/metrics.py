@@ -7,8 +7,11 @@ def exact_match(prediction: str, reference: str) -> float:
 
 
 def json_validity(text: str) -> float:
-    try: json.loads(text); return 1.0
-    except (json.JSONDecodeError, TypeError): return 0.0
+    try:
+        json.loads(text)
+        return 1.0
+    except (json.JSONDecodeError, TypeError):
+        return 0.0
 
 
 def keyword_coverage(prediction: str, keywords: list[str]) -> float:
@@ -34,23 +37,30 @@ def rouge_l(prediction: str, reference: str) -> float:
 
 
 def structured_json_metrics(text: str, reference: str | None, required_fields: list[str]) -> dict:
-    try: parsed = json.loads(text)
+    try:
+        parsed = json.loads(text)
     except (json.JSONDecodeError, TypeError):
         return {"jsonValidity": 0.0, "requiredFieldHitRate": 0.0, "fieldValueAccuracy": 0.0}
+    if not isinstance(parsed, dict):
+        return {"jsonValidity": 1.0, "requiredFieldHitRate": 0.0, "fieldValueAccuracy": 0.0}
     hit = sum(field in parsed for field in required_fields) / len(required_fields) if required_fields else 1.0
     accuracy = 0.0
     if reference:
         try:
             expected = json.loads(reference)
+            if not isinstance(expected, dict):
+                return {"jsonValidity": 1.0, "requiredFieldHitRate": hit, "fieldValueAccuracy": 0.0}
             fields = required_fields or list(expected)
-            accuracy = sum(parsed.get(f) == expected.get(f) for f in fields) / len(fields) if fields else 1.0
+            accuracy = sum(f in parsed and f in expected and parsed[f] == expected[f] for f in fields) / len(fields) if fields else 1.0
         except json.JSONDecodeError:
             accuracy = 0.0
     return {"jsonValidity": 1.0, "requiredFieldHitRate": hit, "fieldValueAccuracy": accuracy}
 
 
 def percentile(values: list[float], p: float) -> float:
-    if not values: return 0.0
-    ordered = sorted(values); position = (len(ordered) - 1) * p
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * p
     low, high = int(position), min(int(position) + 1, len(ordered)-1)
     return ordered[low] + (ordered[high] - ordered[low]) * (position-low)

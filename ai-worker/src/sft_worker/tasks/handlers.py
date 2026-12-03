@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import hashlib
 import logging
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -14,7 +15,8 @@ from ..evaluation.judge import OpenAIJudge
 from ..evaluation.report import build_report
 from ..models.task import TaskMessage, TaskType
 from ..training.config import TrainingConfig
-from ..training.runner import LlamaFactoryTrainer
+from ..training.resources import DevicePool, assigned_devices
+from ..training.runner import LlamaFactoryTrainer, TrainingCanceled
 
 
 logger = logging.getLogger(__name__)
@@ -36,6 +38,8 @@ class TaskHandlers:
         worker_id: str,
         cancel_checker: CancelCheckerFactory | None = None,
     ):
+        self.pool = DevicePool()
+        self.reservations = {}
         self.callback = callback
         self.storage_root = storage_root
         self.trainer = trainer
@@ -70,6 +74,7 @@ class TaskHandlers:
                 # Do not release the active endpoint reservation while a ready
                 # server from an exhausted delivery is still running.
                 await self.deployments.stop(*previous)
+                self._release_devices(task.referenceId)
                 self._deployment_handles.pop(task.referenceId, None)
                 self._deployment_tasks.pop(task.referenceId, None)
         payload = {
@@ -97,6 +102,7 @@ class TaskHandlers:
                 or previous[0] == "EXTERNAL_OPENAI_COMPATIBLE"):
             return
         await self.deployments.stop(*previous)
+        self._release_devices(task.referenceId)
         self._deployment_handles.pop(task.referenceId, None)
         self._deployment_tasks.pop(task.referenceId, None)
         try:
@@ -136,6 +142,7 @@ class TaskHandlers:
         normalized, report_path, report = await asyncio.to_thread(
             validate_and_normalize, Path(task.payload["filePath"]),
             self.storage_root / "datasets" / str(task.referenceId) / self._execution_directory(task),
+            split=task.payload.get("split", False), preference=task.payload.get("preference", False),
         )
         await self._post(
             task, f"/internal/tasks/{task.taskId}/completed",
@@ -166,7 +173,17 @@ class TaskHandlers:
         async def canceled() -> bool:
             return bool(self.cancel_checker and await self.cancel_checker(task.referenceId))
 
-        result = await self.trainer.train(config, generated, progress, canceled)
+        async def check_wait():
+            if await canceled():
+                raise TrainingCanceled("training canceled while waiting for GPU")
+
+        lease, devices = await self.pool.acquire(f"train:{task.referenceId}", config.device_count, check_wait)
+        with lease:
+            token = assigned_devices.set(devices)
+            try:
+                result = await self.trainer.train(config, generated, progress, canceled)
+            finally:
+                assigned_devices.reset(token)
         await self._post(
             task, f"/internal/training-runs/{task.referenceId}/metrics",
             {"metrics": result.metrics, "attempts": result.attempts,
@@ -193,7 +210,19 @@ class TaskHandlers:
         if previous:
             result = previous[1]
         else:
-            result = await self.deployments.start(backend_type, config)
+            if backend_type == "EXTERNAL_OPENAI_COMPATIBLE":
+                result = await self.deployments.start(backend_type, config)
+            else:
+                lease, devices = await self.pool.acquire(
+                    f"deploy:{task.referenceId}", int(config.get("tensorParallelSize", 1)))
+                try:
+                    if devices:
+                        config["environment"] = {**config.get("environment", {}), "CUDA_VISIBLE_DEVICES": devices}
+                    result = await self.deployments.start(backend_type, config)
+                except BaseException:
+                    lease.close()
+                    raise
+                self.reservations[task.referenceId] = lease
             self._deployment_handles[task.referenceId] = (backend_type, result)
         self._deployment_tasks[task.referenceId] = task.model_copy(deep=True)
         # Preserve the ready handle if the response is lost: the backend may
@@ -216,8 +245,14 @@ class TaskHandlers:
             {"status": "STOPPED", "endpointUrl": task.payload.get("endpointUrl"),
              "processId": task.payload.get("processId")},
         )
+        self._release_devices(task.referenceId)
         self._deployment_handles.pop(task.referenceId, None)
         self._deployment_tasks.pop(task.referenceId, None)
+
+    def _release_devices(self, reference_id):
+        reservation = self.reservations.pop(reference_id, None)
+        if reservation:
+            reservation.close()
 
     async def close(self) -> None:
         for reference_id, (backend_type, handle) in list(self._deployment_handles.items()):
@@ -234,6 +269,7 @@ class TaskHandlers:
                 except Exception:
                     logger.exception("unable to finish interrupted deployment stop %s", reference_id)
                 else:
+                    self._release_devices(reference_id)
                     self._deployment_handles.pop(reference_id, None)
                     self._deployment_tasks.pop(reference_id, None)
                 continue
@@ -249,6 +285,7 @@ class TaskHandlers:
             except Exception:
                 logger.exception("unable to report worker shutdown for deployment %s", reference_id)
             finally:
+                self._release_devices(reference_id)
                 self._deployment_handles.pop(reference_id, None)
                 self._deployment_tasks.pop(reference_id, None)
 
@@ -263,27 +300,31 @@ class TaskHandlers:
         judge_config = config.get("judge")
         judge = OpenAIJudge(judge_config, self.inference) if judge_config else None
         samples: list[dict[str, Any]] = []
-        system_prompt = config.get("systemPrompt")
         for row in rows:
             prompt = row.get("instruction", "")
             if row.get("input"):
                 prompt = f"{prompt}\n{row['input']}".strip()
             messages = []
+            system_prompt = config.get("systemPrompt") or row.get("system")
             if system_prompt:
                 messages.append({"role": "system", "content": str(system_prompt)})
+            for question, answer in row.get("history", []):
+                messages.extend([{"role": "user", "content": question}, {"role": "assistant", "content": answer}])
             messages.append({"role": "user", "content": prompt})
             base_response = await self.inference.chat(base_config, messages)
             candidate_response = await self.inference.chat(candidate_config, messages)
             base_answer = self.inference.content(base_response)
             candidate_answer = self.inference.content(candidate_response)
             sample = {
+                "sampleId": hashlib.sha256(json.dumps(messages, ensure_ascii=False, sort_keys=True).encode()).hexdigest(),
+                "messages": messages, "tag": row.get("tag", "default"),
                 "input": prompt, "reference": row.get("output", row.get("reference", "")),
                 "baseAnswer": base_answer, "candidateAnswer": candidate_answer,
                 "baseLatencyMs": base_response["_latencyMs"],
                 "candidateLatencyMs": candidate_response["_latencyMs"],
             }
             if judge:
-                sample["judgeResult"] = await judge.compare(prompt, base_answer, candidate_answer)
+                sample["judgeResult"] = await judge.compare(json.dumps(messages, ensure_ascii=False), base_answer, candidate_answer)
             samples.append(sample)
         output = self.storage_root / "reports" / str(task.referenceId) / self._execution_directory(task)
         report = await asyncio.to_thread(build_report, samples, output, config)

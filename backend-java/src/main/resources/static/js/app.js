@@ -193,14 +193,14 @@ window.viewDatasetVersions = function(dsId) {
   apiOk('/api/datasets/'+dsId+'/versions').then(function(versions){
     var rows = '';
     (versions||[]).forEach(function(v){
-      rows += '<tr><td>v'+v.version_number+'</td><td>'+escapeHtml(v.original_filename)+'</td><td>'+escapeHtml(v.data_format)+'</td><td>'+statusBadge(v.validation_status)+'</td><td style="font-size:12px">'+formatTs(v.created_at)+'</td></tr>';
+      rows += '<tr><td>v'+v.version_number+' (ID '+v.id+')</td><td>'+escapeHtml(v.original_filename)+'</td><td>'+escapeHtml(v.data_format)+'</td><td>'+statusBadge(v.validation_status)+' <button onclick="researchView(\'preview\','+v.id+')">预览</button></td><td style="font-size:12px">'+formatTs(v.created_at)+'</td></tr>';
     });
     openModal('数据集 #'+dsId+' 版本历史', '<table><thead><tr><th>版本</th><th>文件名</th><th>格式</th><th>校验状态</th><th>创建时间</th></tr></thead><tbody>'+rows+'</tbody></table>');
   }).catch(function(e){ toast('加载版本失败: '+e.message, 'error'); });
 };
 
 window.showUploadModal = function(dsId) {
-  openModal('上传数据集版本', '<form id="uploadForm"><div class="form-group"><label>数据格式 <span class="form-hint">ALPACA_JSONL 或 SHAREGPT_JSON</span></label><select class="form-select" name="dataFormat"><option value="ALPACA_JSONL">ALPACA_JSONL</option><option value="SHAREGPT_JSON">SHAREGPT_JSON</option></select></div><div class="form-group"><label>选择文件</label><input type="file" class="form-input" name="file" required></div><div class="form-actions"><button type="button" class="btn btn-secondary" onclick="closeModal()">取消</button><button type="submit" class="btn btn-primary">上传</button></div></form>');
+  openModal('上传数据集版本', '<form id="uploadForm"><div class="form-group"><label>数据格式 <span class="form-hint">ALPACA_JSONL 或 SHAREGPT_JSON</span></label><select class="form-select" name="dataFormat"><option value="ALPACA_JSONL">ALPACA_JSONL</option><option value="SHAREGPT_JSON">SHAREGPT_JSON</option><option value="ALPACA_SPLIT">Alpaca · 固定切分</option><option value="SHAREGPT_SPLIT">ShareGPT · 固定切分</option><option value="PREFERENCE_JSONL">偏好对 · DPO</option></select></div><div class="form-group"><label>选择文件</label><input type="file" class="form-input" name="file" required></div><div class="form-actions"><button type="button" class="btn btn-secondary" onclick="closeModal()">取消</button><button type="submit" class="btn btn-primary">上传</button></div></form>');
   $('#uploadForm').addEventListener('submit', function(e){
     e.preventDefault();
     var fd = new FormData();
@@ -295,7 +295,7 @@ renderers.training = function() {
     var rows = '';
     (runs||[]).forEach(function(r){
       var progress = (parseFloat(r.progress)||0).toFixed(1);
-      rows += '<tr><td>'+r.id+'</td><td>#'+r.run_number+' (实验:'+r.experiment_id+')</td><td>'+statusBadge(r.status)+'</td><td><div style="display:flex;align-items:center;gap:8px"><div class="progress-bar" style="flex:1"><div class="progress-fill" style="width:'+progress+'%"></div></div><span style="font-size:12px">'+progress+'%</span></div></td><td style="font-size:12px">'+formatTs(r.created_at)+'</td><td><button class="btn btn-sm btn-secondary" onclick="viewTrainingDetail('+r.id+')">详情</button> <button class="btn btn-sm btn-danger" onclick="cancelTraining('+r.id+')" '+((r.status==='SUCCEEDED'||r.status==='FAILED'||r.status==='CANCELED')?'disabled':'')+'>取消</button></td></tr>';
+      rows += '<tr><td>'+r.id+'</td><td>#'+r.run_number+' (实验:'+r.experiment_id+')</td><td>'+statusBadge(r.status)+'</td><td><div style="display:flex;align-items:center;gap:8px"><div class="progress-bar" style="flex:1"><div class="progress-fill" style="width:'+progress+'%"></div></div><span style="font-size:12px">'+progress+'%</span></div></td><td style="font-size:12px">'+formatTs(r.created_at)+'</td><td><button class="btn btn-sm btn-secondary" onclick="viewTrainingDetail('+r.id+')">详情</button> <button onclick="researchView(\'compare\','+r.id+')">对比</button> <button class="btn btn-sm btn-danger" onclick="cancelTraining('+r.id+')" '+((r.status==='SUCCEEDED'||r.status==='FAILED'||r.status==='CANCELED')?'disabled':'')+'>取消</button></td></tr>';
     });
     contentEl.innerHTML = '<div class="section-header"><h2>训练任务列表</h2><button class="btn btn-primary" onclick="navigate(\'experiments\')">+ 新建训练</button></div><div class="card"><div class="table-wrap"><table><thead><tr><th>ID</th><th>任务</th><th>状态</th><th>进度</th><th>创建时间</th><th>操作</th></tr></thead><tbody>'+rows+'</tbody></table></div></div>';
   }).catch(function(){ contentEl.innerHTML = '<div class="empty-state"><p>加载失败</p></div>'; });
@@ -334,7 +334,7 @@ renderers.models = function() {
     });
     var drows = '';
     (deps||[]).forEach(function(d){
-      drows += '<tr><td>'+d.id+'</td><td>'+escapeHtml(d.deployment_name)+'</td><td>'+escapeHtml(d.backend_type)+'</td><td>'+statusBadge(d.status)+'</td><td>'+escapeHtml(truncate(d.endpoint_url,40))+'</td><td style="font-size:12px">'+formatTs(d.created_at)+'</td><td><button class="btn btn-sm btn-danger" onclick="stopDeployment('+d.id+')" '+((d.status!=='RUNNING')?'disabled':'')+'>停止</button></td></tr>';
+      drows += '<tr><td>'+d.id+'</td><td>'+escapeHtml(d.deployment_name)+'</td><td>'+escapeHtml(d.backend_type)+'</td><td>'+statusBadge(d.status)+' <button onclick="researchView(\'health\','+d.id+')">健康</button></td><td>'+escapeHtml(truncate(d.endpoint_url,40))+'</td><td style="font-size:12px">'+formatTs(d.created_at)+'</td><td><button class="btn btn-sm btn-danger" onclick="stopDeployment('+d.id+')" '+((d.status!=='RUNNING')?'disabled':'')+'>停止</button>'+ (d.status === 'STOPPED' ? '<button onclick="restartDeployment('+d.id+')">按原配置恢复</button>' : '') +'</td></tr>';
     });
     contentEl.innerHTML = '<div class="card"><div class="card-header"><h3>模型产物</h3></div><div class="table-wrap"><table><thead><tr><th>ID</th><th>名称</th><th>版本</th><th>基座模型</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead><tbody>'+mrows+'</tbody></table></div></div><div class="card"><div class="card-header"><h3>部署实例</h3></div><div class="table-wrap"><table><thead><tr><th>ID</th><th>名称</th><th>类型</th><th>状态</th><th>端点</th><th>创建时间</th><th>操作</th></tr></thead><tbody>'+drows+'</tbody></table></div></div>';
   }).catch(function(){ contentEl.innerHTML = '<div class="empty-state"><p>加载失败</p></div>'; });
@@ -474,10 +474,71 @@ window.viewEvalSamples = function(evalId) {
   apiOk('/api/evaluations/'+evalId+'/samples').then(function(samples){
     var rows = '';
     (samples||[]).forEach(function(s){
-      rows += '<tr><td>'+s.sample_index+'</td><td>'+escapeHtml(truncate(s.input_text,60))+'</td><td>'+escapeHtml(truncate(s.base_answer,40))+'</td><td>'+escapeHtml(truncate(s.candidate_answer,40))+'</td><td>'+statusBadge(s.human_preference)+'</td></tr>';
+      rows += '<tr><td>'+s.sample_index+'</td><td>'+escapeHtml(truncate(s.input_text,60))+'</td><td>'+escapeHtml(truncate(s.base_answer,40))+'</td><td>'+escapeHtml(truncate(s.candidate_answer,40))+'</td><td>'+statusBadge(s.human_preference)+' <button onclick="reviewSample('+evalId+','+s.id+')">标注</button> <button onclick="reserveCase('+evalId+','+s.id+')">留作回归</button></td></tr>';
     });
-    openModal('评测 #'+evalId+' 样本列表', '<div class="table-wrap"><table><thead><tr><th>#</th><th>输入</th><th>基线回答</th><th>候选回答</th><th>人工偏好</th></tr></thead><tbody>'+rows+'</tbody></table></div>');
+    openModal('评测 #'+evalId+' 样本列表', '<button onclick="researchView(\'evaluation\','+evalId+')">与另一轮评测对比</button> <a download="preference.jsonl" href="/api/evaluations/'+evalId+'/export/preference">下载偏好对</a> · <a download="regression.jsonl" href="/api/evaluations/'+evalId+'/export/regression">下载回归集</a><div class="table-wrap"><table><thead><tr><th>#</th><th>输入</th><th>基线回答</th><th>候选回答</th><th>人工偏好</th></tr></thead><tbody>'+rows+'</tbody></table></div>');
   }).catch(function(e){ toast('加载失败', 'error'); });
+};
+
+function runComparison(records) {
+  var columns = records.map(function(item) {
+    var run = item.run, exp = item.experiment;
+    var elapsed = run.finished_at && run.started_at ? Math.round((Date.parse(run.finished_at)-Date.parse(run.started_at))/1000) : null;
+    return Object.assign({Run:run.id, 基座模型:exp.base_model, 数据版本:exp.dataset_version_id,
+      微调方式:exp.finetuning_type, 耗时秒:elapsed, 峰值显存MB:run.peak_gpu_memory_mb,
+      训练损失:run.train_loss, 验证损失:run.eval_loss}, JSON.parse(exp.training_config_json));
+  });
+  var keys = new Set(columns.flatMap(Object.keys));
+  var rows = Array.from(keys, key => '<tr><th>'+escapeHtml(key)+'</th>'+columns.map(c =>
+    '<td>'+escapeHtml(String(c[key] ?? '—'))+'</td>').join('')+'</tr>').join('');
+  return '<table><thead><tr><th>指标或参数</th><th>第一次</th><th>第二次</th></tr></thead><tbody>'+rows+
+    '</tbody></table><details><summary>实际运行配置与关联评测</summary>'+jsonPreview(records,100000)+'</details>';
+}
+
+window.researchView = async function(kind, id) {
+  var url = kind === 'preview' ? '/api/dataset-versions/'+id+'/preview' : '/api/deployments/'+id+'/health';
+  if (kind === 'compare' || kind === 'evaluation') {
+    var other = window.prompt(kind === 'compare' ? '输入第二个训练 Run ID' : '输入同一数据版本的评测 ID');
+    if (!other || !/^\d+$/.test(other)) return;
+    url = (kind === 'compare' ? '/api/training-runs/' : '/api/evaluations/')+id+'/compare/'+other;
+  }
+  try {
+    var value = await apiOk(url);
+    openModal({preview:'原始与标准化样本', health:'最近探测', compare:'训练 Run 对比', evaluation:'候选模型 Exact Match 逐样本对比'}[kind],
+      kind === 'compare' ? runComparison(value) :
+      kind === 'health' && !value.length ? '尚无探测记录' : jsonPreview(value,100000));
+  } catch (error) { toast(error.message, 'error'); }
+};
+window.restartDeployment = async function(id) {
+  try {
+    await apiOk('/api/deployments/'+id+'/restart', {method:'POST'});
+    navigate('models');
+  } catch (error) { toast(error.message,'error'); }
+};
+window.reserveCase = async function(id, sample) {
+  try { await apiOk('/api/evaluations/'+id+'/samples/'+sample+'/regression', {method:'POST'}); toast('已留作回归'); }
+  catch (error) { toast(error.message,'error'); }
+};
+window.reviewSample = async function(id, sample) {
+  try {
+    var samples = await apiOk('/api/evaluations/'+id+'/samples');
+    var item = samples.find(row => row.id === sample);
+    var metrics = JSON.parse(item.automatic_metrics_json || '{}');
+    var detail = {输入:metrics.messages || item.input_text, 参考:item.reference_answer, 基线:item.base_answer, 候选:item.candidate_answer};
+    openModal('人工评审', jsonPreview(detail,1000000) + '<div id="review-options"></div>');
+    for (var [value,label] of Object.entries({BASE:'基线更好', CANDIDATE:'候选更好', TIE:'持平', BOTH_BAD:'均不合格'})) {
+      let preference = value;
+      var button = document.createElement('button');
+      button.textContent = label;
+      button.onclick = async function() {
+        try {
+          await apiOk('/api/evaluations/'+id+'/samples/'+sample+'/human-review', {method:'POST',body:{preference}});
+          viewEvalSamples(id);
+        } catch (error) { toast(error.message,'error'); }
+      };
+      $('#review-options').appendChild(button);
+    }
+  } catch (error) { toast(error.message,'error'); }
 };
 
 // ===== Generic Page Builder =====
@@ -543,6 +604,8 @@ window.showCreateModal = function(pageKey) {
       {label:'LoRA Rank', key:'loraRank', type:'number', required:true, hint:'8'},
       {label:'LoRA Alpha', key:'loraAlpha', type:'number', required:true, hint:'16'},
       {label:'分布式策略', key:'distStrategy', type:'select', options:['NONE','ZERO2','ZERO3','ZERO3_OFFLOAD'], required:true},
+      {label:'模型 revision（可填提交哈希）', key:'modelRevision', type:'text'},
+      {label:'GPU 数量', key:'deviceCount', type:'number', hint:'1'},
       {label:'最大重试', key:'maxRetries', type:'number', required:true, hint:'1'}
     ];
     var formHtml = '<form id="createForm">';
@@ -568,6 +631,8 @@ window.showCreateModal = function(pageKey) {
         datasetVersionId: parseInt(this.datasetVersionId.value),
         finetuningType: this.finetuningType.value,
         trainingConfig: {
+          modelRevision: this.modelRevision.value || null,
+          deviceCount: Number(this.deviceCount.value || 1),
           learningRate: parseFloat(this.lr.value)||0.001,
           numTrainEpochs: parseFloat(this.epochs.value)||1,
           perDeviceTrainBatchSize: parseInt(this.batchSize.value)||1,
